@@ -1,0 +1,3 @@
+pillow>=12.0
+# not installed by pip: poppler (pdfinfo, pdftotext, pdftoppm, pdftohtml), git for REV:PATH,
+# and open (macOS) or xdg-open (Linux) for --open

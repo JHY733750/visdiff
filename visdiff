@@ -1,0 +1,5 @@
+#!/bin/sh
+# visdiff BEFORE AFTER --explain FILE [-o FILE.pdf] [--open] [--note PLACE TEXT] [--box ...]: see visdiff.py. Link this file into a folder
+# on PATH to call it as "visdiff"; the link is followed back to this folder.
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec python3 "$here/visdiff.py" "$@"

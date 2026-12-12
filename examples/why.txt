@@ -1,0 +1,9 @@
+# Why each change of the example was made: one line per place, PLACE: text.
+# The place numbers are the ones that the first run, without --explain, prints.
+1: One more sensor was installed in row 5 after the first count.
+2: The readings were taken at seven o'clock. The first draft gave the wrong hour.
+3: The path is grass. The first draft said gravel by mistake.
+4: The spare logger was given away, and the second gateway that was installed in May is now described.
+5: The July mean was computed again after two missing readings were filled.
+6: The paragraph now follows the table that it talks about.
+7: The August bar now includes two dry days that were missed at first.

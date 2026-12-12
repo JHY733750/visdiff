@@ -1,0 +1,17 @@
+# The planted edits of examples/source/example.tex (marked EDIT there), one per line:
+#   KIND PAGE: PHRASE
+# KIND is removed, added, moved or image. PAGE is the printed page number on the side that has the
+# phrase: the before side for removed, the after side for the others. Spaces in a phrase are ignored.
+# This list was written from the source, not from the output of visdiff.
+removed i: 36
+added i: 37
+removed i: 여섯
+added i: 일곱
+removed 1: gravel
+added 1: grass
+removed 1: old logger is kept in the shed as a spare.
+added 1: A second gateway was installed in May to reach the far end of the rows.
+moved 1: The readings of the sensors at forty centimetres changed slowly
+removed 1: 22.4
+added 1: 23.0
+image 1: the bar chart

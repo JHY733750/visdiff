@@ -1,0 +1,159 @@
+% An invented field note, used as the example pair of visdiff and as its test data.
+% Build with ../build.sh. The switch \aftertrue (set by build.sh) makes the "after" version.
+% Each planted edit is marked EDIT and listed in ../expected.txt.
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=20mm]{geometry}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{NanumBarunGothic}
+\xeCJKsetup{CJKspace=true}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{fancyhdr}
+
+\newif\ifafter
+\input{switch.tex}
+\newcommand{\pick}[2]{\ifafter#2\else#1\fi}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{Soil moisture in a small orchard}
+\fancyhead[R]{Field note}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+\pagenumbering{roman}
+\thispagestyle{plain}
+\begin{center}
+  {\LARGE Soil moisture in a small orchard}\\[4mm]
+  {\large A field note on one growing season}\\[10mm]
+\end{center}
+
+\section*{Summary}
+This note describes how soil moisture was measured in a small apple orchard during one growing season.
+% EDIT 1: a number on the Roman-numbered first page
+The orchard has eight rows of trees, and \pick{36}{37} sensors were placed at two depths along these rows.
+Each sensor reported once every fifteen minutes to a gateway at the end of the path.
+The data show that the rows near the hedge dried out first after each dry spell.
+The note also lists the problems that came up with the sensors and how they were solved.
+
+\section*{요약}
+이 노트는 작은 사과 과수원에서 한 생육기 동안 토양 수분을 측정한 방법을 설명한다.
+% EDIT 2: a word replaced in Korean text
+측정값은 매일 아침 \pick{여섯}{일곱} 시에 모아서 표로 정리했다.
+울타리에 가까운 줄이 건조한 기간 뒤에 가장 먼저 말랐다.
+
+\clearpage
+\pagenumbering{arabic}
+\twocolumn
+
+\section{Site}
+The orchard lies on a gentle slope that faces south. The soil is a loam with some clay in the lower
+rows, and a hedge of hawthorn shelters the west side from the wind. Water comes from a drip line that
+runs along each row, and a timer opens the valve twice a week in summer.
+% EDIT 3: a word replaced in English text
+A \pick{gravel}{grass} path runs along the east side and gives access to all rows with a small cart.
+
+The trees were planted nine years ago. Most of them are on a dwarfing rootstock, so the roots stay in
+the upper half metre of the soil. This is why the sensors were placed at depths of fifteen and forty
+centimetres, and not deeper.
+
+\section{Sensors}
+Each sensor measures the dielectric constant of the soil around two steel rods. A calibration curve
+turns this value into the volumetric water content, in percent. The curve was checked against soil
+samples that were dried in an oven at the start of the season.
+% EDIT 4: a sentence removed
+\ifafter\else The old logger is kept in the shed as a spare. \fi
+The sensors send their readings by radio to a gateway, which stores them on a memory card.
+% EDIT 5: a sentence added
+\ifafter A second gateway was installed in May to reach the far end of the rows.\fi
+
+Two sensors failed in July when a mower cut their cables. They were replaced within a week, and the
+missing readings were left out of the averages. A cable guard made of plastic pipe now protects the
+cables near the path.
+
+% EDIT 6 (part 1): in the "before" version, this paragraph comes before the table.
+\newcommand{\movedparagraph}{The readings of the sensors at forty centimetres changed slowly and lagged
+behind those at fifteen centimetres by about two days after each irrigation.\par}
+\ifafter\else\movedparagraph\fi
+
+\section{Results}
+Table~\ref{tab:means} gives the mean water content of each group of rows for the three summer
+months. The values are averages of all sensors in the group at both depths.
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lrrr}
+    \toprule
+    Rows & June & July & August \\
+    \midrule
+    1--3 (hedge) & 24.1 & 19.8 & 17.2 \\
+    % EDIT 7: a number in a table row
+    4--6 (middle) & 26.3 & \pick{22.4}{23.0} & 20.9 \\
+    7--8 (path) & 27.0 & 23.6 & 21.5 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Mean volumetric water content, in percent.}
+  \label{tab:means}
+\end{table}
+
+% EDIT 6 (part 2): in the "after" version, the same paragraph comes after the table.
+\ifafter\movedparagraph\fi
+
+The rows near the hedge were the driest in every month. The hedge takes water from the same soil, and
+its roots reach well into the first row of trees. The rows near the path were the wettest, because the
+path collects rain and lets it soak into the soil next to it.
+
+Figure~\ref{fig:days} shows the number of dry days in each month. A day is dry when the mean reading
+at fifteen centimetres is below eighteen percent.
+
+\begin{figure}[h]
+  \centering
+  % EDIT 8: the figure image changes (one bar is taller in the "after" version)
+  \includegraphics[width=\columnwidth]{\pick{figure_before.png}{figure_after.png}}
+  \caption{Dry days per month in the rows near the hedge.}
+  \label{fig:days}
+\end{figure}
+
+\section{Weather}
+The season started wet. May had rain on twelve days, and the soil stayed close to field capacity until
+the middle of June. The first long dry spell began in late June and lasted for nineteen days. A second,
+shorter spell came in the middle of August, and it ended with a storm that brought most of the month's
+rain in one night.
+
+Air temperature was measured at a small weather station next to the shed. The warmest day reached
+thirty-three degrees, and on that day the readings at fifteen centimetres fell by almost two percent
+between morning and evening. Such a daily swing was not seen at forty centimetres.
+
+\section{Data handling}
+The gateway wrote one file per day. A short script joined the files, removed readings that were
+outside the range of the sensor, and marked the gaps where a sensor did not report. Gaps shorter than
+one hour were filled by a straight line between the readings on each side. Longer gaps were left empty.
+
+Each reading carries the time at which the gateway received it, not the time at which the sensor took
+it. The delay is a few seconds at most, which is small compared with the interval of fifteen minutes,
+so no correction was made.
+
+All averages in this note use the readings between six and seven in the morning. At that hour the soil
+has had the whole night to settle, and the drip line is never running.
+
+\section{Lessons}
+A sensor that sits in a pocket of air after planting gives readings that are too low for several
+weeks. Each sensor should be pressed firmly into the soil, and the hole should be filled with the same
+soil that came out of it.
+
+The radio range was shorter than the data sheet said, because the leaves of the trees absorb part of
+the signal in summer. A gateway at the middle of the orchard would have been a better choice than one
+at the end of the path.
+
+Battery life was not a problem. The sensors ran through the whole season on one set of batteries, and
+the gateway used a small solar panel.
+
+\section{Next season}
+The plan for next season is to add sensors in the hedge row itself, so that the water use of the hedge
+can be measured directly. The irrigation timer will also be linked to the sensor readings, so that the
+valve opens only when the soil is dry.
+
+\end{document}

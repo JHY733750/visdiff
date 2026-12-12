@@ -1,0 +1,365 @@
+"""Tests on PDFs made by pdfgen.py: one planted change each, and the result it must give.
+
+These tests never skip: they need only poppler and Pillow.
+"""
+import re
+import shutil
+import subprocess
+from collections import Counter
+
+import pytest
+from PIL import Image, ImageChops
+
+import visdiff as v
+from pdfgen import column, words, write_pdf
+
+TEXT = words(0, 120)          # 20 lines of distinct words t000 ... t119
+
+
+def page(lines, x=50, top=60, **kw):
+    return {"text": column(x, top, lines, **kw)}
+
+
+def compare(tmp_path, a, b, boxes=()):
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    return v.compare(str(a), str(b), work, boxes)
+
+
+def explained(tmp_path, a, b) -> list:
+    """['--explain', FILE] with a reason for every place of a and b: the second run of the workflow,
+    after the first run printed the places."""
+    why = tmp_path / "why.txt"
+    why.write_text("".join(f"{pl.number}: test reason {pl.number}\n" for pl in compare(tmp_path, a, b).places))
+    return ["--explain", str(why)]
+
+
+def kinds(res):
+    return Counter(c.kind for c in res.changes)
+
+
+def pair(tmp_path, before, after, **kw):
+    return write_pdf(tmp_path / "a.pdf", before, **kw), write_pdf(tmp_path / "b.pdf", after, **kw)
+
+
+def test_the_same_file_twice_is_reported_identical_and_draws_nothing(tmp_path, capsys):
+    a = write_pdf(tmp_path / "a.pdf", [page(TEXT)])
+    assert v.main([str(a), str(a), "-o", str(tmp_path / "out")]) == 0
+    assert "the inputs are identical" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()                # no report for identical files
+
+
+def test_the_same_content_in_other_bytes_is_no_change(tmp_path, capsys):
+    a = write_pdf(tmp_path / "a.pdf", [page(TEXT)], producer="one")
+    b = write_pdf(tmp_path / "b.pdf", [page(TEXT)], producer="two")
+    assert v.main([str(a), str(b), "-o", str(tmp_path / "out")]) == 0
+    out = capsys.readouterr().out
+    assert "no change in the words" in out and "identical" not in out
+
+
+def test_a_replaced_word_is_one_replaced_change(tmp_path):
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "XYZ")
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "t031", "XYZ")]
+
+
+def test_of_three_equal_numbers_in_a_row_the_one_that_went_is_marked(tmp_path):
+    def table(xs):
+        return {"text": column(50, 60, TEXT[:3]) + [(x, 120, 10, "0") for x in xs] + column(50, 160, TEXT[3:6])}
+    res = compare(tmp_path, *pair(tmp_path, [table([200, 300, 400])], [table([300, 400])]))
+    assert [c.kind for c in res.changes] == ["removed"]
+    assert res.a.words[res.a.units[res.changes[0].a[0]].words[0]].box[0] == pytest.approx(200, abs=1)
+
+
+def test_two_words_that_change_places_are_one_move(tmp_path):
+    after = list(TEXT)
+    after[5] = "t030 t032 t031 t033 t034 t035"
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    assert kinds(res) == {"moved": 1}
+
+
+def test_a_paragraph_moved_to_the_other_column_is_one_move(tmp_path):
+    left, right, para = words(0, 60), words(60, 60), words(200, 18)
+    before = {"text": column(50, 60, left[:5] + para + left[5:]) + column(320, 60, right)}
+    after = {"text": column(50, 60, left) + column(320, 60, right + para)}
+    res = compare(tmp_path, *pair(tmp_path, [before], [after]))
+    assert kinds(res) == {"moved": 1}
+    assert v.text(res.b, res.changes[0].b) == " ".join(para)
+
+
+def test_text_pushed_onto_the_next_page_is_no_change(tmp_path):
+    body = words(0, 420)        # 70 lines
+
+    def doc(split):
+        return [{"text": column(50, 60, body[:split]) + [(290, 810, 10, "- 1 -")]},
+                {"text": column(50, 60, body[split:]) + [(290, 810, 10, "- 2 -")]}]
+    res = compare(tmp_path, *pair(tmp_path, doc(45), doc(38)))
+    assert res.changes == []
+    assert res.counts["page numbers"] == 4
+    assert res.a.labels == {0: "1", 1: "2"}
+
+
+def test_a_new_page_is_no_change_in_the_words_but_is_reported(tmp_path, capsys):
+    a, b = pair(tmp_path, [page(TEXT)], [page(TEXT[:12]), page(TEXT[12:])])
+    assert v.main([str(a), str(b), "-o", str(tmp_path / "out")]) == 0
+    assert "page count changed: 1 → 2" in capsys.readouterr().out
+
+
+def test_a_larger_line_is_one_resized_change(tmp_path):
+    items = column(50, 60, TEXT)
+    bigger = [(x, top, 14 if k == 5 else sz, s) for k, (x, top, sz, s) in enumerate(items)]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": items}], [{"text": bigger}]))
+    assert kinds(res) == {"resized": 1}
+    assert len(res.changes[0].b) == 6
+
+
+def test_a_change_of_spacing_only_is_not_marked_but_counted(tmp_path, capsys):
+    after = list(TEXT)
+    after[5] = "t030 t03 1 t032 t033 t034 t035"
+    a, b = pair(tmp_path, [page(TEXT)], [page(after)])
+    assert v.main([str(a), str(b), "-o", str(tmp_path / "out")]) == 0
+    assert "not marked: 1 spacing-only run," in capsys.readouterr().out
+
+
+def test_a_cut_off_pdf_stops_with_status_2_and_names_the_file(tmp_path, capsys):
+    a = write_pdf(tmp_path / "a.pdf", [page(TEXT)])
+    cut = tmp_path / "cut.pdf"
+    cut.write_bytes(a.read_bytes()[: a.stat().st_size // 2])
+    assert v.main([str(a), str(cut), "-o", str(tmp_path / "out")]) == 2
+    assert "cut.pdf" in capsys.readouterr().err
+
+
+def test_the_report_of_an_a0_page_is_one_pdf_and_nothing_else(tmp_path):
+    left, right = words(0, 240, 5), words(300, 240, 5)
+
+    def a0(lt, rt):
+        return [{"text": column(85, 450, lt, size=33, lead=46) + column(1227, 450, rt, size=33, lead=46)}]
+    lt, rt = list(left), list(right)
+    lt[3] = lt[3].replace("t016", "CHANGED")
+    rt[30] = rt[30].replace("t451", "OTHER")
+    a, b = pair(tmp_path, a0(left, right), a0(lt, rt), size=(2384, 3370))
+    assert v.main([str(a), str(b), "-o", str(tmp_path / "out")] + explained(tmp_path, a, b)) == 1
+    assert [f.name for f in (tmp_path / "out").iterdir()] == ["visdiff.pdf"]
+    info = subprocess.run([v.need("pdfinfo"), str(tmp_path / "out" / "visdiff.pdf")], capture_output=True, text=True)
+    assert info.returncode == 0
+    assert int(re.search(r"^Pages:\s+(\d+)", info.stdout, re.M).group(1)) >= 3   # summary, places, overview
+
+
+def test_rev_path_reads_a_committed_file_and_a_missing_path_is_status_2(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run(git[:3] + ["init", "-q"], check=True)
+    write_pdf(repo / "a.pdf", [page(TEXT)])
+    subprocess.run(git + ["add", "a.pdf"], check=True)
+    subprocess.run(git + ["commit", "-qm", "one"], check=True)
+    after = list(TEXT)
+    after[2] = after[2].replace("t013", "NEW")
+    write_pdf(repo / "a.pdf", [page(after)])
+    subprocess.run(git + ["commit", "-qam", "two"], check=True)
+    monkeypatch.chdir(repo)
+    assert v.main(["HEAD~1:a.pdf", "HEAD:a.pdf", "-o", str(tmp_path / "out")]
+                  + explained(tmp_path, "HEAD~1:a.pdf", "HEAD:a.pdf")) == 1
+    assert "{+NEW+}" in capsys.readouterr().out
+    assert v.main(["HEAD~1:missing.pdf", "HEAD:a.pdf", "-o", str(tmp_path / "out")]) == 2
+    assert "missing.pdf" in capsys.readouterr().err
+
+
+def test_open_without_a_viewer_warns_and_keeps_the_exit_status(tmp_path, monkeypatch, capsys):
+    after = list(TEXT)
+    after[1] = after[1].replace("t007", "NEW")
+    a, b = pair(tmp_path, [page(TEXT)], [page(after)])
+    monkeypatch.setattr(v, "_opener", lambda: None)
+    assert v.main([str(a), str(b), "-o", str(tmp_path / "out"), "--open"] + explained(tmp_path, a, b)) == 1
+    assert "no program to open the PDF" in capsys.readouterr().err
+
+
+def test_a_replaced_image_is_one_image_change(tmp_path):
+    def doc(rgb, x=100, top=400):
+        return [{"text": column(50, 60, TEXT[:10]), "images": [(x, top, 100, 100, rgb)]}]
+    res = compare(tmp_path, *pair(tmp_path, doc((200, 0, 0)), doc((0, 0, 200))))
+    assert kinds(res) == {"image": 1}
+    assert res.changes[0].note == "replaced"
+
+
+def test_an_image_that_only_moved_is_no_change(tmp_path):
+    def doc(x, top):
+        return [{"text": column(50, 60, TEXT[:10]), "images": [(x, top, 100, 100, (200, 0, 0))]}]
+    res = compare(tmp_path, *pair(tmp_path, doc(100, 400), doc(300, 550)))
+    assert res.changes == []
+
+
+def test_a_box_by_hand_is_a_place_but_not_a_change(tmp_path, capsys):
+    a, b = pair(tmp_path, [page(TEXT)], [page(TEXT)], producer="x")
+    b.write_bytes(b.read_bytes().replace(b"(x)", b"(y)"))
+    why = tmp_path / "why.txt"                     # a box marks a change that its author can explain
+    why.write_text("1: The inset figure was redrawn.\n")
+    assert v.main([str(a), str(b), "-o", str(tmp_path / "out"), "--box", "inset", "1:60,300,200,400", "1:60,300,200,400",
+                   "--explain", str(why)]) == 0
+    out = capsys.readouterr().out
+    assert "box" in out and "inset" in out
+    assert (tmp_path / "out" / "visdiff.pdf").exists()
+
+
+def test_version_names_poppler_and_pillow(capsys):
+    assert v.main(["--version"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"visdiff {v.VERSION}") and "poppler" in out and "Pillow" in out
+
+
+# ---------------------------------------------------------------------------------------------
+# the report: running heads, words that only moved, the explanation, the PDF
+
+
+def test_running_heads_are_left_out_so_text_pushed_onto_the_next_page_is_no_change(tmp_path):
+    """Fails without the running-head rule: the head words land at other places of the reading
+    order when the text flow changes."""
+    body = words(0, 600)        # 100 lines
+
+    def doc(s1, s2):
+        head = [(200, 20, 9, "Journal of Tests  Vol. 1")]
+        return [{"text": head + column(50, 80, body[:s1])}, {"text": head + column(50, 80, body[s1:s2])},
+                {"text": head + column(50, 80, body[s2:])}]
+    res = compare(tmp_path, *pair(tmp_path, doc(45, 90), doc(38, 80)))
+    assert res.changes == []
+    assert res.counts["running heads"] == 6
+
+
+def test_a_head_on_fewer_pages_than_the_rule_is_compared(tmp_path):
+    def doc(head):
+        return [{"text": [(200, 20, 9, head)] + column(50, 80, TEXT)}, {"text": column(50, 80, words(500, 60))},
+                {"text": column(50, 80, words(600, 60))}]
+    res = compare(tmp_path, *pair(tmp_path, doc("Draft one"), doc("Draft two")))
+    assert res.counts["running heads"] == 0
+    assert [(v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("one", "two")]
+
+
+def test_a_paragraph_moved_past_a_table_with_a_new_word_is_moved_words_and_one_edit(tmp_path):
+    """The table is longer, so the alignment keeps it and the paragraph comes out as removed in
+    one place and added, with the new word, in another: no exact move. Fails without moved_parts."""
+    para, table, rest = words(200, 18), words(400, 60), words(0, 30)
+    before = {"text": column(50, 60, para + table + rest)}
+    after = {"text": column(50, 60, table + [para[0] + " NEWWORD"] + para[1:] + rest)}
+    res = compare(tmp_path, *pair(tmp_path, [before], [after]))
+    assert sorted(c.kind for c in res.changes) == ["added", "removed"]
+    ex = v.explain(res)
+    verdicts = sorted(e.verdict for e in ex.values())
+    assert verdicts == ["layout", "words"]
+    edit = next(e for e in ex.values() if e.verdict == "words")
+    assert "Added “NEWWORD”." in edit.sentences
+
+
+def test_a_number_change_is_explained_as_one(tmp_path):
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "t931")
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    (ex,) = v.explain(res).values()
+    assert ex.verdict == "words" and ex.sentences == ["A number changed: “t031” became “t931”."]
+
+
+def test_several_changes_in_one_place_are_summed_up_in_one_line_and_not_repeated(tmp_path):
+    """What changed is one line by kind: the page images already show the changes. Fails if the
+    explanation lists or marks the text again (the right side must be the why, not the diff)."""
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "abc")
+    after[6] = after[6].replace("t037", "t037 NEW").replace("t040 ", "")
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    (ex,) = v.explain(res).values()
+    assert ex.verdict == "words"
+    assert ex.sentences == ["3 changes: 1 replacement, 1 addition and 1 removal."]
+    assert not hasattr(ex, "tokens")
+
+
+def test_the_explanation_file_reads_ranges_lists_and_comments_and_refuses_what_it_cannot_place(tmp_path):
+    f = tmp_path / "why.txt"
+    f.write_text("# reasons\n\n1: The title follows claim 1.\n3-5, 8: Line numbers: 5, 10.\n")
+    assert v.read_explanations(f) == {1: "The title follows claim 1.", 3: "Line numbers: 5, 10.",
+                                      4: "Line numbers: 5, 10.", 5: "Line numbers: 5, 10.", 8: "Line numbers: 5, 10."}
+    for bad in ("Title: no place number\n", "9-7: a range that runs backwards\n", "2: one\n1-3: two\n"):
+        f.write_text(bad)
+        with pytest.raises(v.Fail):
+            v.read_explanations(f)
+
+
+def test_the_why_from_the_author_goes_to_its_place(tmp_path):
+    """The reason is the author's, not the tool's. Fails if --explain is not wired to the place."""
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "abc")
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    (ex,) = v.explain(res, {1: "Renamed to match the new term."}).values()
+    assert ex.why == "Renamed to match the new term."
+
+
+def test_explain_is_required_and_every_changed_place_needs_a_line(tmp_path, capsys):
+    """No report without the author's reasons. Fails if a run without --explain, or with a file that
+    misses a changed place, writes a report or does not end with status 2; or if the first run does
+    not print the places that the file needs."""
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "abc")
+    after[18] = after[18].replace("t110", "xyz")
+    a = write_pdf(tmp_path / "a.pdf", [page(TEXT)])
+    b = write_pdf(tmp_path / "b.pdf", [page(after)])
+    out = tmp_path / "out" / "r.pdf"
+    assert v.main([str(a), str(b), "-o", str(out)]) == 2
+    io = capsys.readouterr()
+    assert "{+abc+}" in io.out and "--explain FILE is required" in io.err and "(1, 2)" in io.err
+    assert not out.exists()
+    why = tmp_path / "why.txt"
+    why.write_text("1: Renamed.\n")
+    assert v.main([str(a), str(b), "-o", str(out), "--explain", str(why)]) == 2
+    assert "no explanation for place 2." in capsys.readouterr().err
+    assert not out.exists()
+    why.write_text("1: Renamed.\n2: Renamed too.\n")
+    assert v.main([str(a), str(b), "-o", str(out), "--explain", str(why)]) == 1
+    assert out.exists()
+
+
+def test_identical_files_need_no_explanation(tmp_path):
+    a = write_pdf(tmp_path / "a.pdf", [page(TEXT)])
+    assert v.main([str(a), str(a), "-o", str(tmp_path / "out")]) == 0
+
+
+def test_a_change_of_punctuation_only_is_called_that(tmp_path):
+    after = list(TEXT)
+    after[5] = after[5].replace("t031 t032", "t031-t032")
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    (ex,) = v.explain(res).values()
+    assert ex.sentences == ["Spacing or punctuation only: “t031 t032” became “t031-t032”."]
+
+
+def test_a_replaced_image_gets_a_picture_of_what_differs(tmp_path):
+    def doc(rgb):
+        return [{"text": column(50, 60, TEXT[:10]), "images": [(100, 400, 100, 100, rgb)]}]
+    res = compare(tmp_path, *pair(tmp_path, doc((200, 0, 0)), doc((0, 0, 200))))
+    (ex,) = v.explain(res).values()
+    assert ex.verdict == "figure" and ex.zoom is not None
+
+
+def test_the_pdf_writer_keeps_every_pixel_of_the_256_colour_page(tmp_path):
+    """Two pages with text and marks, written and read back with pdfimages. The image in the PDF
+    must be the 256-colour page exactly, and the 256 colours must stay close to the page. Fails if
+    a page is lost, has another size, or its rows are decoded wrong (predictor, palette, bits)."""
+    from PIL import ImageDraw
+    pages = []
+    for k in range(2):
+        im = Image.new("RGB", (900, 600), "white")
+        d = ImageDraw.Draw(im)
+        d.rectangle([40, 40, 400, 120], fill=(250, 215, 215), outline=(215, 45, 45), width=3)
+        d.text((60, 60 + 200 * k), f"page {k + 1}: 토양 수분 ρ_k", fill=(20, 20, 20), font=v.font(40))
+        d.line([(0, 599), (899, 0)], fill=(25, 150, 60), width=5)
+        pages.append(im)
+    pdf = tmp_path / "p.pdf"
+    v.write_pdf(pages, pdf, "test")
+    info = subprocess.run([v.need("pdfinfo"), str(pdf)], capture_output=True, text=True).stdout
+    assert re.search(r"^Pages:\s+2$", info, re.M)
+    assert f"{900 * 72 / v.PAGE_DPI:g} x {600 * 72 / v.PAGE_DPI:g} pts" in info
+    subprocess.run([v.need("pdfimages"), "-png", str(pdf), str(tmp_path / "x")], check=True)
+    back = sorted(tmp_path.glob("x-*.png"))
+    assert len(back) == 2
+    for im, f in zip(pages, back):
+        q = v.quantize(im).convert("RGB")
+        assert ImageChops.difference(Image.open(f).convert("RGB"), q).getbbox() is None
+        # each page has fewer than 256 colours, so they all stay: mean error 0. The fast octree method
+        # used 18 colours here and was off by 0.95 grey levels on average (measured 2026-11-25).
+        assert sum(ImageChops.difference(q, im).convert("L").getdata()) / (im.width * im.height) < 0.1
