@@ -640,6 +640,11 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
                     if gap <= 3 * TABLE_GAP * h and CAPTION.match(texts.get(i, "")):
                         run.append((i, b))
                     break
+                if not up and CAPTION.match(texts.get(i, "")):
+                    after = [r for r in rows if r[1][1] >= b[3]][:3]
+                    if (after and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h
+                            and any(j in numeric for j, _ in after)):
+                        break                      # table rows follow: the caption of the next table
                 run.append((i, b))
                 edge = b[1] if up else b[3]
                 if CAPTION.match(texts.get(i, "")):
@@ -651,8 +656,10 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
             left_out = run[len(near):]
             if not any(i in numeric for i, _ in left_out):
                 left_out = []                      # no row of the table is left out: nothing to add
-            for i, b in reversed(left_out):        # from the far end: rows without numbers
-                if i in numeric or len(far) == 4:
+            top_caption = bool(left_out) and bool(CAPTION.match(texts.get(left_out[-1][0], "")))
+            for j, (i, b) in enumerate(reversed(left_out)):   # from the far end: rows without numbers,
+                heading = up and j == (1 if top_caption else 0)  # and the first row of the table: its
+                if (i in numeric and not heading) or len(far) == 4:   # headings, also "2024 2025"
                     break
                 far.append(b)
             if far:
@@ -798,11 +805,11 @@ def image_area(c: Change) -> tuple | None:
     """For a replaced image of the same size: the area where the two images differ strongly, as
     fractions of the width and the height of the image, with a small margin. Each colour channel
     counts alone: yellow on white is a small change in grey and a large one in blue. Also sets
-    c.faint_outside when pixels outside that area differ a little. None when the sizes differ or
+    c.faint_outside to the largest difference (of 255) of a pixel outside that area. None when the sizes differ or
     the images differ only in faint colours."""
     if hasattr(c, "area"):
         return c.area
-    c.area, c.faint_outside = None, False
+    c.area, c.faint_outside = None, 0
     try:
         a, b = (Image.open(f).convert("RGB") for f in (c.a_img, c.b_img))
     except (OSError, TypeError, AttributeError):
@@ -815,9 +822,9 @@ def image_area(c: Change) -> tuple | None:
             pad = max(6, round(0.03 * max(a.size)))
             r = (max(0, box[0] - pad), max(0, box[1] - pad), min(a.width, box[2] + pad), min(a.height, box[3] + pad))
             c.area = (r[0] / a.width, r[1] / a.height, r[2] / a.width, r[3] / a.height)
-            faint = diff.point(lambda v: 255 if v > 8 else 0)
-            faint.paste(0, r)
-            c.faint_outside = faint.getbbox() is not None
+            outside = diff.copy()
+            outside.paste(0, r)
+            c.faint_outside = outside.getextrema()[1]   # 0: every pixel outside the frame is the same
     return c.area
 
 
@@ -1321,7 +1328,8 @@ def explain(res: Result, whys: dict | None = None, moved: dict | None = None) ->
                 if c.note == "replaced":
                     area = image_area(c)
                     if area and c.faint_outside:
-                        s.append("The frame shows the strong differences. Outside the frame, colours differ a little.")
+                        s.append(f"The frame shows the strong differences. Outside the frame, colours also differ, "
+                                 f"by up to {c.faint_outside} of 255.")
                     elif area and (area[2] - area[0]) * (area[3] - area[1]) < 0.5:
                         s.append("Only the framed area of the image differs.")
             elif c.kind == "box":
@@ -1610,11 +1618,20 @@ def _breaks(block: Image.Image, first: int, rest: int) -> list:
     return out
 
 
+def _page_end(ink: list, y: int, limit: int) -> int:
+    """The end of a part that starts at row y and is at most limit rows high: the lowest row with
+    the least ink in the lower half of the part, so that the break falls between two lines."""
+    if len(ink) - y <= limit:
+        return len(ink)
+    return min(range(y + limit, y + limit // 2, -1), key=lambda r: ink[r - 1])
+
+
 def place_block(book: Book, pl: Place, res: Result, ex: Explanation, img: Image.Image) -> None:
     """One place: what the tool found as the heading, the marked crops, the tool's own lines, and
-    the agent's claim last. A place taller than a page goes on onto the next pages: it breaks
-    between lines, never makes the words smaller, and each next page repeats the heading, the
-    before and after labels and the link back to the summary."""
+    the agent's claim last. A place taller than a page goes on onto the next pages. It never makes
+    the words smaller. Before and after side by side break each at a gap between two of their own
+    lines, because their lines are not always at the same height. Each next page repeats the
+    heading, the before and after labels and the link back to the summary."""
     head = Column(CONTENT_W)
     head.text([(ex.heading, "head")], size=40, after=2)
     sub = f"Place {pl.number}  ·  before {_pages_of(res, pl, 'a')}  →  after {_pages_of(res, pl, 'b')}"
@@ -1625,36 +1642,56 @@ def place_block(book: Book, pl: Place, res: Result, ex: Explanation, img: Image.
         if ex.heading.strip("“”") not in s:        # a sentence that only repeats the heading is left out
             found.plain(s, "ctx", size=26, after=4)
     k = min(1.0, CONTENT_W / img.width)
-    parts = [hi, _fit(img, k)]
-    if found.y:
-        parts.append(found.render(CONTENT_H))
-    parts.append(_claim(ex, CONTENT_W))
-    block = _vstack(*parts)
+    crops = _fit(img, k)
+    tail = ([found.render(CONTENT_H)] if found.y else []) + [_claim(ex, CONTENT_W)]
     back = "Back to the summary"
-    label_h = 46
-    labels = [(x * k, hi.height + 18 + top * k, hi.height + 18 + bottom * k, name)
-              for x, top, bottom, name in getattr(img, "labels", [])]
-    more = Column(CONTENT_W)
-    more.text([(ex.heading, "head")], size=32, after=2)
-    more.plain(f"Place {pl.number}, continued", "label", size=26, after=8)
-    more_head = more.render(CONTENT_H)
-    first = None
-    for y0, y1 in _breaks(block, CONTENT_H, CONTENT_H - more_head.height - label_h):
-        part = block.crop((0, y0, block.width, y1))
-        if y0:
-            repeat = [(x, name) for x, top, bottom, name in labels if top - label_h < y0 < bottom]
-            strip = Image.new("RGB", (block.width, label_h if repeat else 0), "white")
-            for x, name in repeat:
-                _tdraw(ImageDraw.Draw(strip), x, 6, f"{name}, continued", 26, NEUTRAL, bold=True)
-            part = _vstack(more_head, strip, part, gap=0)
-        page, top = book.put(part, rule=y1 >= block.height)
-        if first is None:
-            first = (page, top)
-            book.link(page, PAGE_W - MARGIN - _tw(back, 26), top + round(40 * 1.42) + 4, back, 26, 0)
-        else:
-            book.link(page, PAGE_W - MARGIN - _tw(back, 26), top + round(32 * 1.42) + 4, back, 26, 0)
-    book.place_page[pl.number] = first[0]
-    book.outline.append((f"Place {pl.number}: {ex.heading}", first[0]))
+    pages = []
+
+    def put(im: Image.Image, rule: bool, link_y: int) -> None:
+        page, top = book.put(im, rule)
+        if link_y and page not in pages:
+            pages.append(page)
+            book.link(page, PAGE_W - MARGIN - _tw(back, 26), top + link_y, back, 26, 0)
+
+    whole = _vstack(hi, crops, *tail)
+    if whole.height <= CONTENT_H:
+        put(whole, True, round(40 * 1.42) + 4)
+    else:
+        labels = [(round(x * k), round(top * k), round(bottom * k), name)
+                  for x, top, bottom, name in getattr(img, "labels", [])]
+        beside = len(labels) == 2 and labels[0][1] == labels[1][1]
+        xs = [0, labels[1][0], crops.width] if beside else [0, crops.width]
+        columns = list(zip(xs, xs[1:]))
+        inks = [_ink_rows(crops.crop((x0, 0, x1, crops.height))) for x0, x1 in columns]
+        more = Column(CONTENT_W)
+        more.text([(ex.heading, "head")], size=32, after=2)
+        more.plain(f"Place {pl.number}, continued", "label", size=26, after=8)
+        more_head = more.render(CONTENT_H)
+        label_h = 46
+        ys = [0] * len(columns)
+        first = True
+        while any(y < crops.height for y in ys):
+            limit = CONTENT_H - (hi.height + 18 if first else more_head.height + label_h)
+            ends = [_page_end(ink, y, limit) for ink, y in zip(inks, ys)]
+            part = Image.new("RGB", (crops.width, max(e - y for e, y in zip(ends, ys))), "white")
+            for (x0, x1), y, e in zip(columns, ys, ends):
+                part.paste(crops.crop((x0, y, x1, e)), (x0, 0))
+            if first:
+                part = _vstack(hi, part)
+            else:
+                repeat = [(x, name) for x, top, bottom, name in labels
+                          if any(x0 <= x < x1 and top - label_h < y < bottom for (x0, x1), y in zip(columns, ys))]
+                strip = Image.new("RGB", (crops.width, label_h if repeat else 0), "white")
+                for x, name in repeat:
+                    _tdraw(ImageDraw.Draw(strip), x, 6, f"{name}, continued", 26, NEUTRAL, bold=True)
+                part = _vstack(more_head, strip, part, gap=0)
+            put(part, False, round((40 if first else 32) * 1.42) + 4)
+            ys, first = ends, False
+        rest = _vstack(*tail)
+        for y0, y1 in _breaks(rest, CONTENT_H, CONTENT_H):
+            put(rest.crop((0, y0, rest.width, y1)), y1 >= rest.height, 0)
+    book.place_page[pl.number] = pages[0]
+    book.outline.append((f"Place {pl.number}: {ex.heading}", pages[0]))
 
 
 def _middle(s: str, width: int, size: int) -> str:

@@ -544,3 +544,74 @@ def test_a_place_a_little_taller_than_a_page_is_not_made_smaller_than_10_pt(tmp_
     book = v.Book("test")
     v.place_block(book, res.places[0], res, exps[1], v.place_image(res.places[0], res, pages, mk))
     assert scales and min(scales) * v.WORD_PX >= v.MIN_WORD_PX * 0.999
+
+
+def _table(top=80, n=20, caption="Table 1: Temperature measured in degrees Celsius.",
+           header="Position January February March"):
+    rows = [(50, top, 10, caption), (50, top + 30, 10, header)]
+    return rows + [(50, top + 50 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}")
+                   for k in range(n)]
+
+
+def _shown(res, pl, side):
+    doc = res.a if side == "a" else res.b
+    boxes = [r for _, r in pl.regions[side]] + [r for _, _, r in pl.context.get(side, [])]
+    return {w.text for w in doc.words for r in boxes
+            if r[0] <= w.box[0] and w.box[2] <= r[2] and r[1] <= w.box[1] and w.box[3] <= r[3]}
+
+
+def test_column_headings_with_numbers_are_still_headings(tmp_path):
+    """The headings are years. They have numbers, like the rows of data, but they are the first
+    row of the table under its caption. Fails if they are taken for a row of data and left out."""
+    rows = _table(header="Position 2024 2025 2026")
+    after = [(x, y, s, t.replace("210.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Table", "2024", "2025", "2026"} <= _shown(res, pl, side)
+
+
+def test_the_caption_of_the_next_table_is_not_shown_with_this_table(tmp_path):
+    """Two long tables, one under the other; a row of the first one changed. The caption of the
+    second table introduces the rows under it. Fails if it is shown as context of the first table."""
+    rows = _table(top=60, n=18, caption="Table 1: Motor temperature in degrees Celsius.")
+    rows += _table(top=365, n=18, caption="Table 2: Fuel pressure in kilopascals.", header="Position Minimum Mean Maximum")
+    after = [(x, y, s, t.replace("210.0", "999.0") if y < 365 else t) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        shown = _shown(res, pl, side)
+        assert {"Motor", "January"} <= shown and "Fuel" not in shown
+
+
+def test_a_small_difference_outside_the_frame_is_reported_with_its_size(tmp_path):
+    """A grey area changed by 8 of 255, outside the frame of a yellow square. The report must not
+    say that only the framed area differs. Fails if differences of 8 or less are ignored."""
+    def yellow_and_grey(b):
+        b.paste((255, 255, 0), (50, 50, 80, 80))
+        b.paste((247, 247, 247), (300, 30, 390, 190))
+    c, res = _image_change(tmp_path, yellow_and_grey)
+    text = " ".join(v.explain(res, {1: "unknown"})[1].sentences)
+    assert "Only the framed area" not in text and "up to 8 of 255" in text
+
+
+def test_lines_at_other_heights_on_the_two_sides_break_between_lines_on_each_side(tmp_path, monkeypatch):
+    """The after lines are 6 pt lower than the before lines, so no pixel row is free on both sides.
+    Each side must break between two of its own lines. Fails with one break row for both sides."""
+    def side(prefix, shift):
+        return [(35, 95 + k * 12 + (shift if k else 0), 10, " ".join(f"{prefix}{i:03d}" for i in range(k * 4, k * 4 + 4)))
+                for k in range(55)]
+    a, b = pair(tmp_path, [{"text": side("gypsy", 0)}], [{"text": side("jumpy", 6)}])
+    res = compare(tmp_path, a, b)
+    pieces = []
+    put = v.Book.put
+    monkeypatch.setattr(v.Book, "put", lambda book, im, rule=True: (pieces.append(im), put(book, im, rule))[1])
+    book = v.Book("test")
+    work = tmp_path / "work"
+    pages = {"a": v.Pages(res.a, {0}, work, "a"), "b": v.Pages(res.b, {0}, work, "b")}
+    mk = {"a": v.marks(res, "a"), "b": v.marks(res, "b")}
+    pl = res.places[0]
+    v.place_block(book, pl, res, v.explain(res, {pl.number: "unknown"})[pl.number], v.place_image(pl, res, pages, mk))
+    assert len(pieces) >= 3
+    for im in pieces[:-1]:
+        assert _blank_row(im, im.height - 1)
