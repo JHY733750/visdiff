@@ -121,6 +121,9 @@ def test_the_crop_of_a_table_row_keeps_the_headings_and_the_caption(tmp_path):
         assert any(t.startswith("Rows June July August") for t in inside), (side, inside)
         assert any(t.startswith("Table 1:") for t in inside), (side, inside)
         assert not any(below in t for t in inside), (side, inside)
+        # the whole table is in the crop, so no extra crop: the text above it ("Table 1 gives the
+        # mean …") is a sentence, not a caption, and no row of the table is left out
+        assert not pl.context.get(side), (side, pl.context)
 
 
 def test_the_report_has_links_and_bookmarks_for_each_place(tmp_path):

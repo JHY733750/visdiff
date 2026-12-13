@@ -430,3 +430,117 @@ def test_the_overviews_show_every_page_of_a_place_that_crosses_a_page(tmp_path):
     pl = v.Place([], regions={"a": [(0, box), (1, box)], "b": [(0, box), (1, box)]})
     doc = v.Doc("x", tmp_path / "x.pdf", "", "", 2)
     assert v.overview_pairs(v.Result(doc, doc, places=[pl])) == [(0, 0), (1, 1)]
+
+
+def _image_change(tmp_path, b_draw):
+    a = Image.new("RGB", (400, 200), "white")
+    b = a.copy()
+    b_draw(b)
+    a.save(tmp_path / "a.png")
+    b.save(tmp_path / "b.png")
+    box = (0, (100.0, 400.0, 300.0, 500.0))         # 200 x 100 pt: 2 px of the image per pt
+    c = v.Change("image", a_box=box, b_box=box, note="replaced", a_img=tmp_path / "a.png", b_img=tmp_path / "b.png")
+    doc = v.Doc("x", tmp_path / "x.pdf", "", "", 1, sizes=[(595, 842)])
+    return c, v.Result(doc, doc, changes=[c], places=[v.Place([c], number=1)])
+
+
+def test_the_image_frame_takes_a_change_of_colour_that_grey_would_hide(tmp_path):
+    """A yellow square on white differs by about 29 in grey and by 255 in blue. Fails if the
+    difference is taken in grey: then the frame goes round the black square only."""
+    def two_squares(b):
+        b.paste((0, 0, 0), (40, 50, 70, 80))
+        b.paste((255, 255, 0), (300, 100, 340, 140))
+    c, res = _image_change(tmp_path, two_squares)
+    x0, y0, x1, y1 = v.image_area(c)
+    assert x0 <= 40 / 400 and x1 >= 340 / 400 and y0 <= 50 / 200 and y1 >= 140 / 200
+
+
+def test_the_report_says_only_the_frame_differs_only_when_nothing_outside_it_differs(tmp_path):
+    """A strong square and a faint shift of colour elsewhere. The frame goes round the strong
+    square, so the report must not say that only the framed area differs. Fails if it does."""
+    def strong_and_faint(b):
+        b.paste((0, 0, 0), (40, 50, 70, 80))
+        b.paste((240, 240, 255), (300, 100, 380, 180))  # 15 in red and green: under the threshold
+    c, res = _image_change(tmp_path, strong_and_faint)
+    text = " ".join(v.explain(res, {1: "unknown"})[1].sentences)
+    assert "Only the framed area" not in text and "outside the frame" in text.lower()
+
+    def strong_only(b):
+        b.paste((0, 0, 0), (40, 50, 70, 80))
+    c, res = _image_change(tmp_path, strong_only)
+    assert "Only the framed area of the image differs." in v.explain(res, {1: "unknown"})[1].sentences
+
+
+def _long_table(tmp_path):
+    rows = [(50, 80, 10, "Table 1: Temperature measured in degrees Celsius."),
+            (50, 110, 10, "Position January February March")]
+    rows += [(50, 130 + k * 14, 10, f"Row{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(20)]
+    after = [(x, y, s, t.replace("210.0", "999.0")) for x, y, s, t in rows]
+    return compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+
+
+def test_a_changed_row_deep_in_a_long_table_still_shows_the_caption_and_the_headings(tmp_path):
+    """Row 11 of 20 changed. Its crop cannot reach the top of the table, so the caption and the
+    column headings come as a separate crop. Fails without that crop, or if it is the whole table."""
+    res = _long_table(tmp_path)
+    (pl,) = res.places
+    for side, doc in (("a", res.a), ("b", res.b)):
+        boxes = [r for _, r in pl.regions[side]] + [r for _, _, r in pl.context.get(side, [])]
+        shown = {w.text for w in doc.words for r in boxes
+                 if r[0] <= w.box[0] and w.box[2] <= r[2] and r[1] <= w.box[1] and w.box[3] <= r[3]}
+        assert {"Table", "January", "March", "Row11"} <= shown
+        assert "Row2" not in shown                  # the rows between are left out
+
+
+def _passage(tmp_path, n):
+    before = column(50, 100, words(0, n * 6), size=10, lead=12)
+    after = column(50, 100, [s.replace("t", "x") for s in words(0, n * 6)], size=10, lead=12)
+    a, b = pair(tmp_path, [{"text": before}], [{"text": after}])
+    return compare(tmp_path, a, b)
+
+
+def _blank_row(im, y):
+    """No ink on the row: no pixel darker than the ink limit (text and mark lines are darker)."""
+    return min(im.convert("L").crop((0, y, im.width, y + 1)).getdata()) >= v.INK
+
+
+def test_a_place_taller_than_a_page_breaks_between_lines_and_repeats_its_heading(tmp_path, monkeypatch):
+    """55 replaced lines do not fit on one page. Every page break must fall between two lines, and
+    every page of the place must have the link back to the summary. Fails with a cut at a fixed
+    height (the cut goes through a line here) or without the link on the next pages."""
+    res = _passage(tmp_path, 55)
+    pieces = []
+    put = v.Book.put
+    def record(book, im, rule=True):
+        at = put(book, im, rule)
+        pieces.append((at[0], im))
+        return at
+    monkeypatch.setattr(v.Book, "put", record)
+    book = v.Book("test")
+    book.y = v.PAGE_H
+    exps = v.explain(res, {1: "unknown"})
+    work = tmp_path / "work"
+    pages = {"a": v.Pages(res.a, {0}, work, "a"), "b": v.Pages(res.b, {0}, work, "b")}
+    mk = {"a": v.marks(res, "a"), "b": v.marks(res, "b")}
+    v.place_block(book, res.places[0], res, exps[1], v.place_image(res.places[0], res, pages, mk))
+    assert len(pieces) >= 2
+    for _, im in pieces[:-1]:
+        assert _blank_row(im, im.height - 1)
+    back = {page for page, _, target in book.links if target == 0}
+    assert {page for page, _ in pieces} <= back
+
+
+def test_a_place_a_little_taller_than_a_page_is_not_made_smaller_than_10_pt(tmp_path, monkeypatch):
+    """50 replaced lines are a little taller than a page. The words must stay at MIN_WORD_PX or
+    more: the place goes onto a second page instead. Fails if the block is shrunk to fit."""
+    res = _passage(tmp_path, 50)
+    scales = []
+    fit = v._fit
+    monkeypatch.setattr(v, "_fit", lambda im, s: (scales.append(s), fit(im, s))[1])
+    exps = v.explain(res, {1: "unknown"})
+    work = tmp_path / "work"
+    pages = {"a": v.Pages(res.a, {0}, work, "a"), "b": v.Pages(res.b, {0}, work, "b")}
+    mk = {"a": v.marks(res, "a"), "b": v.marks(res, "b")}
+    book = v.Book("test")
+    v.place_block(book, res.places[0], res, exps[1], v.place_image(res.places[0], res, pages, mk))
+    assert scales and min(scales) * v.WORD_PX >= v.MIN_WORD_PX * 0.999

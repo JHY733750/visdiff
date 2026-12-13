@@ -119,8 +119,11 @@ The report is one PDF for the person who checks the changes. Its pages are image
    "Image changed". The agent's text never goes into the heading. Then the marked crops of the before
    page and the after page, at the full width of the page. They are side by side when the words stay
    10 pt or larger, and one above the other when not. A crop has whole lines. The crop of a table row
-   also has the column headings and the caption. Then, under the crops, the agent's claim, or "Reason
-   unknown". Each block has a link back to the summary.
+   also has the column headings and the caption. When the table is too long for one crop, they come as
+   a separate crop above it, with a grey strip that says "rows of the table not shown". Then, under the
+   crops, the agent's claim, or "Reason unknown". Each block has a link back to the summary. A block
+   taller than a page goes on onto the next page. It breaks between two lines of text and is never made
+   smaller than 10 pt. The next page repeats the heading, the before and after labels and the link.
 3. **Page overviews.** One page for each pair of pages with a changed place, also the second page of a
    place that crosses a page break. Both pages are faded, and each place is at full contrast, boxed and
    numbered. Under it, links to the places.
@@ -170,7 +173,8 @@ Place numbers, borders and the before and after labels are dark grey.
 
 - **Drawings without words.** A change in the lines of a vector drawing is not found. Only the words in
   the drawing are compared. Use `--box`. An embedded image is compared as a whole, and the report frames
-  the area where its pixels differ.
+  the area where its pixels differ strongly in any colour. When pixels outside the frame differ a
+  little, the report says so.
 - **Why a change was made.** The tool shows what changed. The reason comes from `--explain`, and it is
   only as good as the agent that wrote it.
 - The tool leaves out the following, and the summary page and the printed list give the count of each:
@@ -205,7 +209,11 @@ Place numbers, borders and the before and after labels are dark grey.
    one image replaced, nearest first.
 7. Changes in one column less than three word heights apart make one place. Its crop is grown to whole
    rows. For a table row, the crop also takes the rows near it, across gaps of up to 1.8 word heights and
-   up to 5 word heights away, and stops after a caption ("Table 1", "Fig. 2", "표 1", "그림 1").
+   up to 5 word heights away, and stops after a caption ("Table 1:", "Fig. 2.", "표 1.", "그림 1:"). A
+   caption has punctuation or the end of the line after its number, so "Table 1 gives …" is a sentence.
+   It can be up to 5.4 word heights from the table. When rows of the table with numbers are past those
+   5 word heights, the rows without numbers at the far end of the table (caption, headings, notes)
+   become a separate crop.
    `pdftoppm` renders only the changed pages, at a resolution where words are about 30 px high. Pillow
    draws the marks.
 8. **Words that only moved.** A paragraph that the text flow moves past a table comes out as a removed
@@ -239,14 +247,17 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   running-head rule, the moved words, the colour reduction, the PNG predictor, the rule that
   `--explain` is required, the rule that moved text needs a line too, the `unknown` line, the list
   printed before the report is made, the heading that does not take the claim, the overviews of every
-  page of a place, and the frame round the area of an image that differs.
+  page of a place, the frame round the area of an image that differs (also a change in one colour),
+  the sentence about faint differences outside the frame, the caption and headings of a long table,
+  the page break between two lines with the repeated heading and link, and the 10 pt minimum.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is
   a planted edit. The test fails on the old reading order (lines of two columns joined), with the two
   PDFs swapped, with any one edit taken out of the list, and with a wrong page in the list. Two more
-  tests check the table crop on both sides (it fails without the table rule and without the stop at
-  the caption) and the links and bookmarks of the report.
+  tests check the table crop on both sides (it fails without the table rule, without the stop at
+  the caption, and with an extra crop of the text above the table) and the links and bookmarks of the
+  report.
 - `tests/test_separation.py` runs a copy of `visdiff.py` in another folder with `python -I`, and runs
   the `visdiff` wrapper.
 
