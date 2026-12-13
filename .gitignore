@@ -6,6 +6,6 @@ __pycache__/
 *.png
 !examples/before.pdf
 !examples/after.pdf
-!examples/report-page-2.png
+!examples/report-page.png
 # local notes that are not published
 archive/

@@ -104,3 +104,33 @@ def test_the_report_is_written_in_less_than_30_s(tmp_path):
     assert v.main([str(BEFORE), str(AFTER), "-o", str(out), "--explain", str(why)]) == 1
     assert time.perf_counter() - t0 < 30
     assert out.read_bytes()[:5] == b"%PDF-"
+
+
+def test_the_crop_of_a_table_row_keeps_the_headings_and_the_caption(tmp_path):
+    """The changed cell 22.4 → 23.0 is in a table row. On both sides its crop must show the column
+    headings, which say July, and the caption, which says the unit, and no line of the text under
+    the caption: the moved paragraph after, "The rows near the hedge" before. Fails without the
+    table rule, or if the crop runs on past the caption."""
+    res = compare(tmp_path)
+    (pl,) = [pl for pl in res.places if any("22.4" in v.text(res.a, c.a) for c in pl.changes)]
+    for side, doc, below in (("a", res.a, "The rows near the hedge"), ("b", res.b, "forty centimetres")):
+        texts = v._row_texts(doc)
+        (p, (x0, y0, x1, y1)), = pl.regions[side]
+        inside = [texts.get(i, "") for i, (q, b) in enumerate(doc.rows)
+                  if q == p and b[1] < y1 and y0 < b[3] and b[0] < x1 and x0 < b[2]]
+        assert any(t.startswith("Rows June July August") for t in inside), (side, inside)
+        assert any(t.startswith("Table 1:") for t in inside), (side, inside)
+        assert not any(below in t for t in inside), (side, inside)
+
+
+def test_the_report_has_links_and_bookmarks_for_each_place(tmp_path):
+    """Each index row opens its place, each place links back to the summary, and the viewer lists
+    each place as a bookmark. Fails if a link or a bookmark is missing."""
+    why = tmp_path / "why.txt"
+    places = compare(tmp_path).places
+    why.write_text("".join(f"{pl.number}: unknown\n" for pl in places))
+    out = tmp_path / "report.pdf"
+    assert v.main([str(BEFORE), str(AFTER), "-o", str(out), "--explain", str(why)]) == 1
+    pdf = out.read_bytes()
+    assert pdf.count(b"/Subtype /Link") >= 2 * len(places)
+    assert b"/Outlines" in pdf and pdf.count(b"/Title ") >= len(places) + 1   # the bookmarks and the file title

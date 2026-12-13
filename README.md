@@ -1,20 +1,41 @@
 # visdiff
 
-visdiff compares two PDFs and explains, in one PDF report, what changed on the printed page and why.
+visdiff shows a person every change between two versions of a document that a normal diff viewer
+cannot show. It puts each change in one PDF report, as before-and-after crops of the printed page.
 
-![A report page: each changed place shows the before page and the after page side by side, with the changes marked, and beside it the reason for the change](examples/report-page-2.png)
+![A report page: each place has a heading that says what the tool found, the marked before and after crops, and the agent's claim under them](examples/report-page.png)
 
-A source diff shows the changes in the source of a document. It does not show what the changes did to
-the built pages: a paragraph that moved to the next column, a number in a table, a figure that was
-replaced. visdiff reads the two built PDFs, finds each changed place, and marks it on the page images.
-The person or agent who made the changes gives the reason for each place with `--explain`. A reader can
-then open the report and follow every change without help.
+visdiff is a tool for people who write documents with an AI agent. The agent edits the document. The
+person then checks each change on the page, without reading the source or the diff.
+
+- **Fixed code does the work.** The comparison, the marks, the crops and the layout use no AI. This
+  keeps the AI usage of a review small.
+- **The agent only runs the tool and gives the reasons.** It reads the short list that visdiff prints,
+  and writes one line for each place with `--explain`. It does not need to open the report.
+- **The agent that runs visdiff can be another agent.** It does not always know why a change was made.
+  When it does not know, it writes that the reason is unknown. It must not guess.
+- **The picture is the evidence.** A reason is a claim. The person checks the claim against the marked
+  page.
+
+## Input files
+
+| Input | Status |
+| --- | --- |
+| PDF (`.pdf`) | Supported. |
+| Word documents (`.docx`, `.doc`, `.odt`, `.rtf`) | Planned. LibreOffice will convert each file to PDF first. |
+| Slides (`.pptx`, `.ppt`, `.odp`) | Planned. LibreOffice will convert each file to PDF first. |
+| PostScript (`.eps`, `.ps`) | Planned. Ghostscript will convert each file to PDF first. |
+
+A converted file looks as LibreOffice shows it, not as Microsoft Office shows it. Both versions go
+through the same converter, so the comparison is fair, but the page breaks can be different from Word.
+
+## What it reads
 
 - It reads two-column layouts, Roman and Arabic page numbers, running heads and tables.
 - Text that only flowed to another column or page is not reported as a change. A paragraph that moved
   is one move, not a removal and an addition.
 - It works with Korean (Hangul) and other scripts that poppler can extract.
-- A report is not written until each changed place has a reason.
+- A report is not written until each place has a line: a reason, or `unknown`.
 
 ## Install
 
@@ -52,15 +73,16 @@ visdiff examples/before.pdf examples/after.pdf --explain examples/why.txt --open
 2. Write one line per place into a text file, and run again with `--explain FILE`.
 
 ```text
-# PLACE: why. PLACE is a number, a range 4-9, or a list 3,5,7-9. Lines that start with # are skipped.
+# PLACE: reason. PLACE is a number, a range 4-9, or a list 3,5,7-9. Lines that start with # are skipped.
 1: One more sensor was installed in row 5 after the first count.
 3: The path is grass. The first draft said gravel by mistake.
+4-5: unknown
 ```
 
-The place numbers stay the same while the two PDFs stay the same. Each place with changed words, a
-changed figure or a box needs a line. Layout-only places do not need one. A missing line, a malformed
-line or a place given twice stops the run: visdiff names the problem, writes no report, and exits with
-status 2.
+Every place needs a line, also a place where the words only moved. Write `unknown` when you do not
+know why a change was made. The report then says "Reason unknown" for that place. The place numbers
+stay the same while the two PDFs stay the same. A missing line, a malformed line or a place given
+twice stops the run: visdiff names the problem, writes no report, and exits with status 2.
 
 Each input is a file path or `REV:PATH`, a file at a git revision. The path is relative to the current
 folder:
@@ -73,7 +95,7 @@ A build overwrites its PDF. To keep a "before" side, copy the file before the ed
 
 | Option | Effect |
 | --- | --- |
-| `--explain FILE` | **Required when the PDFs differ.** The reason for each place, one line per place (`PLACE: text`). It is the **Why** of the place and its line in the index. |
+| `--explain FILE` | **Required when the PDFs differ.** One line per place (`PLACE: reason` or `PLACE: unknown`). The report shows it as the agent's claim under the evidence. |
 | `--note PLACE TEXT` | The same for one place. |
 | `-o FILE.pdf` | Write the report to `FILE.pdf`. A path that does not end in `.pdf` is a folder, and the report is `visdiff.pdf` in it. Without `-o`, a new file is made in the temporary folder, and its path is printed. |
 | `--open` | Open the report in the default viewer. |
@@ -81,70 +103,76 @@ A build overwrites its PDF. To keep a "before" side, copy the file before the ed
 | `--version` | Print the versions of visdiff, poppler and Pillow. |
 
 Exit status: `0` no change; `1` changes, and a report was written; `2` error. An error is a missing or
-incomplete file, a missing program, no `--explain` for PDFs that differ, or a changed place without a
-line. Identical files give "the inputs are identical", exit status 0 and no report.
+incomplete file, a missing program, no `--explain` for PDFs that differ, or a place without a line. Identical files give "the inputs are identical", exit status 0 and no report.
 
 ## The report
 
-The report is one PDF. Its pages are images, 2800 × 1980 px at 200 px per inch:
+The report is one PDF for the person who checks the changes. Its pages are images, 2800 × 1980 px at
+200 px per inch:
 
 1. **The summary page.** The two files (name, time, page count, hash), the number of places of each
-   kind, the colour key, and an index: each place with its pages, its kind and its reason.
-2. **Changed words and figures.** One row per place, in page order. On the left: the before page and
-   the after page side by side, with the changes marked. On the right:
-   - the kind: *Words changed*, *Figure changed*, *Size changed* or *Marked by hand*;
-   - **Why:** the reason, from `--explain`;
-   - **What changed:** one grey line, for example "“36” became “37”.", "A number changed: “22.4”
-     became “23.0”." or "2 changes: 1 addition and 1 removal.";
-   - for a figure image that changed: both images with the area that differs boxed and enlarged.
-3. **Layout only.** Places where no word changed, for example a paragraph that moved past a table.
-   Their images are smaller. A reader can skip them.
-4. **Page overviews.** One image per changed page pair. Both pages are faded, and each place is at
-   full contrast, boxed and numbered.
+   kind, where the claims come from and how many are unknown, the key to the marks, and an index. Each
+   index row gives what the tool found, the printed pages, and a link to the report page of the place.
+   The first page overview fills the rest of the page.
+2. **One block per place, in page order.** First, a heading that says what the tool found, in fixed
+   words: "“36” became “37”", "Words removed and words added", "Same words, different position",
+   "Image changed". The agent's text never goes into the heading. Then the marked crops of the before
+   page and the after page, at the full width of the page. They are side by side when the words stay
+   10 pt or larger, and one above the other when not. A crop has whole lines. The crop of a table row
+   also has the column headings and the caption. Then, under the crops, the agent's claim, or "Reason
+   unknown". Each block has a link back to the summary.
+3. **Page overviews.** One page for each pair of pages with a changed place, also the second page of a
+   place that crosses a page break. Both pages are faded, and each place is at full contrast, boxed and
+   numbered. Under it, links to the places.
 
-The list of changes is also printed, for a terminal or an agent. The example pair gives:
+The viewer also lists each place as a bookmark.
+
+The list is printed first, before the report is made, for the agent that runs the tool. It has one
+line per place, with tabs between the fields. The example pair gives:
 
 ```text
-visdiff 0.2 · poppler 26.08.0 · Pillow 12.0.0
-before  examples/before.pdf   sha256 c4aace1f4374  2026-12-12 12:07:17  3 pages
-after   examples/after.pdf   sha256 a124c496ae59  2026-12-12 12:07:19  3 pages
-7 places, 8 changes: added 1, image 1, moved 1, removed 1, replaced 4
-
-  1  replaced  p.i (1) → p.i (1)   rows of trees, and [-36-]{+37+} sensors were placed at
-  2  replaced  p.i (1) → p.i (1)   설명한다. 측정값은 매일 아침 [-여섯-]{+일곱+} 시에 모 아서 표로
-  3  replaced  p.1 (2) → p.1 (2)   week in summer. A [-gravel-]{+grass+} path runs along the
-  4  removed   p.1 (2) → p.1 (2)   of the season. The [-old logger is kept in the shed as a spare. The-] sen- sors send their readings
-  4  added     p.1 (2) → p.1 (2)   on a memory card. {+A second gateway was installed in May to reach the far end of the rows.+} Two sensors failed in
-  5  replaced  p.1 (2) → p.1 (2)   17.2 4–6 (middle) 26.3 [-22.4-]{+23.0+} 20.9 7–8 (path) 27.0
-  6  moved     p.1 (2) → p.1 (2)   "The readings of the sensors at forty centimetres changed slowly and lagged behind those at fifteen cen- timetres by about two days after each irrigation." (24 words)
-  7  image     p.1 (2) → p.1 (2)   an embedded image replaced
-
+before	examples/before.pdf	3 pages
+after	examples/after.pdf	3 pages
+place	before page	after page	change	before text	after text
+1	i (1)	i (1)	replaced	36	37
+2	i (1)	i (1)	replaced	여섯	일곱
+3	1 (2)	1 (2)	replaced	gravel	grass
+4	1 (2)	1 (2)	removed and added	old logger is kept in the shed as a spare. The	A second gateway was installed in May to reach…
+5	1 (2)	1 (2)	replaced	22.4	23.0
+6	1 (2)	1 (2)	moved	The readings of the sensors at forty…	The readings of the sensors at forty…
+7	1 (2)	1 (2)	image changed
 not marked: 0 spacing-only runs, 6 page numbers, 0 running-head rows, 0 leader dots (both documents)
 not compared: changes in drawings that have no words
 ```
 
-- The input lines give the hash, time and page count of each file. Compare the time with the time of
-  the edit: the tool does not check if a file is out of date.
-- Each change line gives the place number, the kind, the pages (before → after) and the text, in the
-  form of `git diff --word-diff`: up to four words of context, `[-removed-]` and `{+added+}`. A page is
-  its printed number with its index in brackets, `p.i (1)`, or the index alone.
+- A page is its printed number with its index in brackets, `i (1)`, or the index alone.
+- The change is one of: `replaced`, `removed`, `added`, `removed and added`, `spacing changed`,
+  `moved`, `resized`, `image changed`, `image added`, `image removed`, `marked by hand`.
+- A text field has at most 48 characters. `…` marks the place where words were left out.
+- When the report is written, two more lines follow: `report: PATH` and `reasons: N given, M unknown`.
+  Progress messages go to the error output.
+
+Each mark has its own shape, so that it can be read without colour:
 
 | Kind | Meaning | Before side | After side |
 | --- | --- | --- | --- |
-| removed | words on the before side only | red | red caret where they were |
-| added | words on the after side only | green caret where they go | green |
-| replaced | both | red | green |
-| moved | the same words, without spaces, at another place | blue | blue |
+| removed | words on the before side only | red tint, struck through | red caret where they were |
+| added | words on the after side only | green caret where they go | green tint, underlined |
+| replaced | both | red tint, struck through | green tint, underlined |
+| moved | the same words, without spaces, at another place | blue outline round each line | blue outline round each line |
 | resized | the same words, more than 8 % taller or shorter | blue outline | blue outline |
-| image | an embedded image whose content changed, was removed or was added | orange outline | orange outline |
+| image | an embedded image whose content changed, was removed or was added | thick orange frame round the area that differs | thick orange frame round the area that differs |
 | box | `--box` | blue outline and label | blue outline and label |
+
+Place numbers, borders and the before and after labels are dark grey.
 
 ## What it does not see
 
 - **Drawings without words.** A change in the lines of a vector drawing is not found. Only the words in
-  the drawing are compared. Use `--box`. An embedded image is compared as a whole, and the report shows
-  where its pixels differ.
-- **Why a change was made.** The tool shows what changed. The reason comes from `--explain`.
+  the drawing are compared. Use `--box`. An embedded image is compared as a whole, and the report frames
+  the area where its pixels differ.
+- **Why a change was made.** The tool shows what changed. The reason comes from `--explain`, and it is
+  only as good as the agent that wrote it.
 - The tool leaves out the following, and the summary page and the printed list give the count of each:
   - **Spacing only:** a changed run whose two sides are the same when all spaces are taken out. The
     text extractor can split words in different ways in two builds.
@@ -175,21 +203,26 @@ not compared: changes in drawings that have no words
 6. `pdftohtml -xml` extracts each embedded image with its box. The images are compared by content hash,
    so an image that only moved is no change. A gone image and a new image at most three pages apart are
    one image replaced, nearest first.
-7. Changes in one column less than three word heights apart make one place. `pdftoppm` renders only the
-   changed pages, at a resolution where words are about 26 px high. Pillow draws the marks.
+7. Changes in one column less than three word heights apart make one place. Its crop is grown to whole
+   rows. For a table row, the crop also takes the rows near it, across gaps of up to 1.8 word heights and
+   up to 5 word heights away, and stops after a caption ("Table 1", "Fig. 2", "표 1", "그림 1").
+   `pdftoppm` renders only the changed pages, at a resolution where words are about 30 px high. Pillow
+   draws the marks.
 8. **Words that only moved.** A paragraph that the text flow moves past a table comes out as a removed
    run in one place and an added run in another, often with a new sentence in the same run, so step 5
    finds no move. A run of 5 words and 15 characters or more that a removed run and an added run share
    is marked as moved. So are gaps of 3 words or fewer between two such runs, a table read in another
    order (10 shared words or more, and 70 % of the smaller run), and the rest of a replaced run that is
    the same text without spaces.
-9. **Explanation.** For each place: the kind, the reason from `--explain`, and one line on what changed.
+9. **Explanation.** For each place: a heading from what the tool found, one line on what changed when
+   the heading does not say it, and the claim from `--explain`.
    A character that the first font cannot draw (Greek, math) is drawn in a fallback font. Math letters
    (`𝜌`, `𝑘`) are written as plain letters.
 10. **The PDF.** The report pages are drawn with Pillow, reduced to 256 colours by median cut, and
     written as PNG data with the PNG predictors (FlateDecode), so the text in them stays sharp. Pillow's
-    own PDF writer stores pages as JPEG, which blurs text. The file is written under another name and
-    then renamed, so a reader never sees half of it.
+    own PDF writer stores pages as JPEG, which blurs text. The index rows, the links back to the summary
+    and the page overviews are PDF links, and each place is a bookmark. The file is written under
+    another name and then renamed, so a reader never sees half of it.
 
 ## Tests
 
@@ -203,13 +236,17 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
 - `tests/test_synthetic.py` writes small PDFs with `tests/pdfgen.py`, each with one planted change, and
   checks the kind and the place of the result. Each rule was switched off in turn, and its test failed:
   the move rule, the number place, the page-number band, the resize limit, the column gap, the
-  running-head rule, the moved words, the colour reduction, the PNG predictor, and the rule that
-  `--explain` is required.
+  running-head rule, the moved words, the colour reduction, the PNG predictor, the rule that
+  `--explain` is required, the rule that moved text needs a line too, the `unknown` line, the list
+  printed before the report is made, the heading that does not take the claim, the overviews of every
+  page of a place, and the frame round the area of an image that differs.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is
   a planted edit. The test fails on the old reading order (lines of two columns joined), with the two
-  PDFs swapped, with any one edit taken out of the list, and with a wrong page in the list.
+  PDFs swapped, with any one edit taken out of the list, and with a wrong page in the list. Two more
+  tests check the table crop on both sides (it fails without the table rule and without the stop at
+  the caption) and the links and bookmarks of the report.
 - `tests/test_separation.py` runs a copy of `visdiff.py` in another folder with `python -I`, and runs
   the `visdiff` wrapper.
 

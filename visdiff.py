@@ -7,12 +7,13 @@ Each side is a file path or REV:PATH, a file at a git revision. The words of bot
 their boxes are put in reading order over all pages and aligned as one sequence, so text that only
 moves to the next column or page is no change. Running heads are left out. Each difference gets a
 kind: removed, added, replaced, moved, resized, or image (an embedded image whose content changed).
-The output is one PDF: a summary page, then each place with the before and after page side by side
-and beside it why the change was made, from --explain, then the page overviews. The list of changes
-is also printed. --explain is required when a place has changed words or figures, because only the
-author of a change can say why: a first run without it prints the numbered places and writes no
+The list of places is printed first, one line per place, for the agent that runs the tool. The
+output is one PDF for the person who checks the changes: a summary page, then each place with what
+the tool found, the marked before and after crops, and the agent's claim of why, from --explain,
+then the page overviews. Every place needs a line in --explain, or the word "unknown" when the
+agent does not know the reason: a first run without it prints the numbered places and writes no
 report; the second run with --explain FILE writes it. Exit status: 0 no change, 1 changes (report
-written), 2 error, including a missing --explain or a changed place without a line in it.
+written), 2 error, including a missing --explain or a place without a line in it.
 
 The reasons for each rule are in README.md, in the section "How it works".
 """
@@ -43,7 +44,7 @@ import zlib
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-VERSION = "0.2"
+VERSION = "0.3"
 
 # Lengths are fractions of the median word height on the page, so that one rule fits a large-format
 # page (words 33 pt high) and an A4 page of body text (11 pt).
@@ -60,8 +61,8 @@ NEAR = 30
 MAX_WINDOW = 4        # a moved block may be in this many runs on one side (a paragraph across a page)
 IMAGE_PAGES = 3       # a gone image and a new image this many pages apart or less can be one image replaced
 MAX_PX = 2000         # the long side of every image: an image viewer shows it whole at this size
-WORD_PX = 26          # word height in pixels at which pages are rendered
-MIN_WORD_PX = 14      # below this, before and after are put one above the other
+WORD_PX = 30          # word height in pixels at which pages are rendered: about 11 pt on a report page
+MIN_WORD_PX = 28      # below this (10 pt on a report page), before and after are put one above the other
 GAP_PX = 24
 FURNITURE_PAGES = 3   # a row in the top or bottom band whose words (without digits) are on this many pages is a running head
 MIN_RELOCATE = 15     # characters (without spaces) and MIN_MOVED_WORDS words: a shorter run shared by a removed
@@ -72,15 +73,19 @@ MIN_MOVED_WORDS = 5   # and an added run is an edit, not a move by the text flow
 # the report: one PDF of page images, PAGE_DPI pixels per inch
 PAGE_W, PAGE_H, PAGE_DPI = 2800, 1980, 200
 MARGIN, FOOT, ROW_GAP = 70, 56, 36
-TEXT_W = 820                                   # the explanation column
-IMG_W = PAGE_W - 2 * MARGIN - 50 - TEXT_W      # the image column
+CONTENT_W = PAGE_W - 2 * MARGIN                # the evidence takes the full width of the page
+TABLE_REACH = 5.0     # a crop of a table row grows by whole rows up to this many word heights...
+TABLE_GAP = 1.8       # ...across vertical gaps of at most this many word heights (headings, caption)
 BODY_PT = 27
 NUMBER = re.compile(r"^[-+−]?\d+([.,]\d+)*%?$")
 LEADER = re.compile(r"^[.·․…⋅]+$")
 PAGE_NUMBER = re.compile(r"^[-–—]?(\d+|[ivxlcdm]+)[-–—]?$", re.IGNORECASE)   # "11", "- 11 -", "vi"
+# colour marks changes only; each mark also has its own shape, so that it reads without colour:
+# removed is struck through, added is underlined, moved is outlined, a changed image area is a thick frame
 COLOR = {"del": (215, 45, 45), "add": (25, 150, 60), "move": (40, 90, 220), "resize": (40, 90, 220),
          "image": (230, 125, 0), "box": (40, 90, 220)}
-PLACE_BOX = (190, 30, 30)
+NEUTRAL = (70, 70, 80)    # place numbers, borders, before and after labels
+UNKNOWN = "unknown"       # the --explain text for a place whose reason the agent does not know
 FONTS = ["/System/Library/Fonts/AppleSDGothicNeo.ttc", "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
          "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
          "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"]
@@ -164,7 +169,7 @@ class Result:
     places: list = field(default_factory=list)
     counts: Counter = field(default_factory=Counter)
     versions: str = ""
-    unexplained: list = field(default_factory=list)  # places with changed words or figures and no --explain text
+    unexplained: list = field(default_factory=list)  # places without a line in --explain
 
 
 # ---------------------------------------------------------------------------------------------
@@ -591,6 +596,50 @@ def _near(doc: Doc, s1: list, s2: list) -> bool:
     return ax0 < bx1 and bx0 < ax1 and max(by0 - ay1, ay0 - by1) <= PLACE_GAP * doc.h(p)
 
 
+CAPTION = re.compile(r"^(table|tab\.|figure|fig\.|표|그림)\s*[\dIVX]", re.IGNORECASE)
+
+
+def _row_texts(doc: Doc) -> dict:
+    """Row index -> the text of the row, made once per document."""
+    if not hasattr(doc, "row_texts"):
+        per: dict = {}
+        for wd in doc.words:
+            per.setdefault(wd.row, []).append(wd.text)
+        doc.row_texts = {r: " ".join(ws) for r, ws in per.items()}
+    return doc.row_texts
+
+
+def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
+    """The crop in whole rows, so that no line is cut through. The crop of a table row also takes
+    the rows near it, across small gaps, and as wide as they are: the column headings and the
+    caption, which say what a number in the row means. It stops after a caption ("Table 1: …")."""
+    x0, y0, x1, y1 = box
+    h = doc.h(p)
+    rows = sorted(((i, b) for i, (q, b) in enumerate(doc.rows) if q == p and b[0] < x1 and x0 < b[2]),
+                  key=lambda r: r[1][1])
+    for _, b in rows:
+        if b[1] < y1 and y0 < b[3]:
+            y0, y1 = min(y0, b[1]), max(y1, b[3])
+    if table:
+        texts = _row_texts(doc)
+        top, bottom = y0 - TABLE_REACH * h, y1 + TABLE_REACH * h
+        for i, b in reversed([r for r in rows if r[1][3] <= y0]):
+            if b[1] < top or y0 - b[3] > TABLE_GAP * h:
+                break
+            y0, x0, x1 = min(y0, b[1]), min(x0, b[0]), max(x1, b[2])
+            if CAPTION.match(texts.get(i, "")):
+                break
+        for i, b in [r for r in rows if r[1][1] >= y1]:
+            if b[3] > bottom or b[1] - y1 > TABLE_GAP * h:
+                break
+            y1, x0, x1 = max(y1, b[3]), min(x0, b[0]), max(x1, b[2])
+            if CAPTION.match(texts.get(i, "")):
+                break
+    W, H = doc.sizes[p]
+    pad = 0.15 * h
+    return (x0, max(0, y0 - pad), x1, min(H, y1 + pad))
+
+
 def group(A: Doc, B: Doc, changes: list) -> list:
     def key(c):
         if c.b:
@@ -618,15 +667,21 @@ def group(A: Doc, B: Doc, changes: list) -> list:
                     q = per.get(p, (x0, y0, x1, y1))
                     per[p] = (min(q[0], x0), min(q[1], y0), max(q[2], x1), max(q[3], y1))
             regions = []
+            table = any(doc.words[w].bucket is not None for c in pl.changes
+                        for u in (c.a if side == "a" else c.b) for w in doc.units[u].words)
             for p, (x0, y0, x1, y1) in sorted(per.items()):
                 W, H = doc.sizes[p]
                 m = CONTEXT * doc.h(p)
-                regions.append((p, (max(0, x0 - m / 2), max(0, y0 - m), min(W, x1 + m / 2), min(H, y1 + m))))
+                box = (max(0, x0 - m / 2), max(0, y0 - m), min(W, x1 + m / 2), min(H, y1 + m))
+                regions.append((p, _grow(doc, p, box, table)))
             pl.regions[side] = regions
         ra, rb = pl.regions["a"], pl.regions["b"]
         if len(ra) == 1 and len(rb) == 1 and ra[0][0] == rb[0][0]:
             (p, a), (_, b) = ra[0], rb[0]
-            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:   # a change in one spot: one shared rectangle
+            near = 0.6 * A.h(p)
+            # a change in one spot: one shared rectangle, so that both crops line up. Not when the
+            # text around it moved (a table that moved up): the union would cut the lines of one side.
+            if abs(a[1] - b[1]) < near and abs(a[3] - b[3]) < near and a[0] < b[2] and b[0] < a[2]:
                 u = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
                 pl.regions = {"a": [(p, u)], "b": [(p, u)]}
     return places
@@ -711,6 +766,26 @@ class Pages:
         return im
 
 
+def image_area(c: Change) -> tuple | None:
+    """For a replaced image of the same size: the area where the two images differ, as fractions
+    of the width and the height of the image, with a small margin. None when the sizes differ or
+    the images differ only in faint colours."""
+    if hasattr(c, "area"):
+        return c.area
+    c.area = None
+    try:
+        a, b = (Image.open(f).convert("RGB") for f in (c.a_img, c.b_img))
+    except (OSError, TypeError, AttributeError):
+        return None
+    if a.size == b.size:
+        box = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 40 else 0).getbbox()
+        if box:
+            pad = max(6, round(0.03 * max(a.size)))
+            c.area = (max(0, box[0] - pad) / a.width, max(0, box[1] - pad) / a.height,
+                      min(a.width, box[2] + pad) / a.width, min(a.height, box[3] + pad) / a.height)
+    return c.area
+
+
 def marks(res: Result, side: str, moved: dict | None = None) -> dict:
     """Marks per page of one side: (box, style). Words of a removed or added run that only moved
     (moved_parts) are marked as moved."""
@@ -724,7 +799,12 @@ def marks(res: Result, side: str, moved: dict | None = None) -> dict:
         style = {"removed": "del", "added": "add", "replaced": "del" if side == "a" else "add",
                  "moved": "move", "resized": "resize", "image": "image", "box": "box"}[c.kind]
         if box:
-            out.setdefault(box[0], []).append((box[1], style, c.note if c.kind == "box" else ""))
+            r = box[1]
+            area = image_area(c) if c.kind == "image" and c.note == "replaced" else None
+            if area:                                   # the frame goes round the area that differs
+                w, h = r[2] - r[0], r[3] - r[1]
+                r = (r[0] + area[0] * w, r[1] + area[1] * h, r[0] + area[2] * w, r[1] + area[3] * h)
+            out.setdefault(box[0], []).append((r, style, c.note if c.kind == "box" else ""))
         only = moved.get(id(c), (set(), set()))[0 if side == "a" else 1]
         for u in units:
             for w in doc.units[u].words:
@@ -735,6 +815,20 @@ def marks(res: Result, side: str, moved: dict | None = None) -> dict:
             w = doc.words[doc.units[min(at, len(doc.units) - 1)].words[0 if at < len(doc.units) else -1]]
             x = w.box[0] if at < len(doc.units) else w.box[2]
             out.setdefault(w.page, []).append(((x, w.box[1], x, w.box[3]), "caret_" + ("del" if c.kind == "removed" else "add"), ""))
+    return {p: _merge(v) for p, v in out.items()}
+
+
+def _merge(items: list) -> list:
+    """Neighbouring word marks of one kind on one row as one mark: a moved sentence gets one
+    outline, a removed one a single line through it."""
+    out = []
+    for box, st, label in items:
+        if out and st in ("del", "add", "move") and out[-1][1] == st:
+            pb, h = out[-1][0], box[3] - box[1]
+            if abs(pb[1] - box[1]) < 0.5 * h and -0.2 * h <= box[0] - pb[2] < 1.5 * h:
+                out[-1] = ((pb[0], min(pb[1], box[1]), box[2], max(pb[3], box[3])), st, label)
+                continue
+        out.append((box, st, label))
     return out
 
 
@@ -750,9 +844,21 @@ def draw(img: Image.Image, page_marks: list, k: float, ox: float = 0, oy: float 
             c = COLOR[style[6:]]
             d.line([(x0 - lw, y0 - 2 * lw), (x0 - lw, y1 + 2 * lw)], fill=c + (255,), width=max(2, 2 * lw))
             d.polygon([(x0 - 5 * lw, y1 + 5 * lw), (x0 + 3 * lw, y1 + 5 * lw), (x0 - lw, y1 + lw)], fill=c + (255,))
-        elif style in ("del", "add", "move"):
+        elif style == "del":                          # struck through
             c = COLOR[style]
-            d.rectangle([x0 - lw, y0 - lw, x1 + lw, y1 + lw], fill=c + (70,), outline=c + (255,), width=lw)
+            d.rectangle([x0 - lw, y0 - lw, x1 + lw, y1 + lw], fill=c + (60,))
+            ym = (y0 + y1) / 2
+            d.line([(x0 - lw, ym), (x1 + lw, ym)], fill=c + (190,), width=max(1, lw))   # thin: the word stays readable
+        elif style == "add":                          # underlined
+            c = COLOR[style]
+            d.rectangle([x0 - lw, y0 - lw, x1 + lw, y1 + lw], fill=c + (60,))
+            d.line([(x0 - lw, y1 + 2 * lw), (x1 + lw, y1 + 2 * lw)], fill=c + (255,), width=max(2, 2 * lw))
+        elif style == "move":                         # outlined
+            c = COLOR[style]
+            d.rectangle([x0 - lw, y0 - lw, x1 + lw, y1 + lw], fill=c + (45,), outline=c + (255,), width=max(2, lw))
+        elif style == "image":                        # a thick frame
+            c = COLOR[style]
+            d.rectangle([x0 - 2 * lw, y0 - 2 * lw, x1 + 2 * lw, y1 + 2 * lw], outline=c + (255,), width=max(4, 3 * lw))
         else:
             c = COLOR[style]
             d.rectangle([x0 - 2 * lw, y0 - 2 * lw, x1 + 2 * lw, y1 + 2 * lw], outline=c + (255,), width=max(2, 2 * lw))
@@ -781,8 +887,8 @@ def _fit(im: Image.Image, s: float) -> Image.Image:
 
 
 def place_image(pl: Place, res: Result, pages: dict, mk: dict) -> Image.Image:
-    """Before beside after (or above it when the words would be too small), with the place number,
-    the pages and the kinds of change on top."""
+    """Before beside after, or before above after when the words would be smaller than MIN_WORD_PX
+    side by side. Each side has a neutral label; the heading of the place is drawn above it."""
     sides = []
     for side, doc in (("a", res.a), ("b", res.b)):
         crops = []
@@ -792,42 +898,41 @@ def place_image(pl: Place, res: Result, pages: dict, mk: dict) -> Image.Image:
             crops.append(draw(pg.crop(r), mk[side].get(p, []), k, r[0], r[1]))
         sides.append(_stack(crops))
     a, b = sides
-    s = min(1.0, (MAX_PX - 3 * GAP_PX) / (a.width + b.width))
+    s = min(1.0, (CONTENT_W - GAP_PX) / (a.width + b.width))
     beside = WORD_PX * s >= MIN_WORD_PX
     if not beside:
-        s = min(1.0, (MAX_PX - 2 * GAP_PX) / max(a.width, b.width))
+        s = min(1.0, CONTENT_W / max(a.width, b.width))
     a, b = _fit(a, s), _fit(b, s)
-    head = 56
-    f = font(26)
-    pa = ", ".join(res.a.label(p) for p, _ in pl.regions["a"]) or "—"
-    pb = ", ".join(res.b.label(p) for p, _ in pl.regions["b"]) or "—"
-    kinds = ", ".join(sorted({c.kind for c in pl.changes}))
+    head = 46
     if beside:
-        W, H = a.width + b.width + 3 * GAP_PX, head + max(a.height, b.height) + GAP_PX
-        pos = [(GAP_PX, head), (2 * GAP_PX + a.width, head)]
+        half = (CONTENT_W - GAP_PX) // 2
+        wide = a.width + b.width + GAP_PX > CONTENT_W or max(a.width, b.width) > half
+        xb = a.width + GAP_PX if wide else half + GAP_PX
+        W, H = (xb + b.width), head + max(a.height, b.height)
+        pos = [(0, head), (xb, head)]
     else:
-        W, H = max(a.width, b.width) + 2 * GAP_PX, 2 * head + a.height + b.height + GAP_PX
-        pos = [(GAP_PX, head), (GAP_PX, 2 * head + a.height)]
-    out = Image.new("RGB", (max(W, 900), H), (245, 245, 245))
+        W, H = max(a.width, b.width), 2 * head + a.height + b.height + GAP_PX // 2
+        pos = [(0, head), (0, 2 * head + a.height + GAP_PX // 2)]
+    out = Image.new("RGB", (W + 2, H + 2), "white")
     d = ImageDraw.Draw(out)
-    for (x, y), im, name, pages_s, col in ((pos[0], a, "before", pa, COLOR["del"]), (pos[1], b, "after", pb, COLOR["add"])):
-        out.paste(im, (x, y))
-        d.rectangle([x - 1, y - 1, x + im.width, y + im.height], outline=(150, 150, 150))
-        tx = x + (70 if (x, y) == pos[0] else 0)
-        d.text((tx, y - 12), f"{name}  {pages_s}", fill=col, font=f, anchor="lb")
-    d.text((GAP_PX, pos[0][1] - 12), str(pl.number), fill=PLACE_BOX, font=font(34), anchor="lb")
-    d.text((out.width - GAP_PX, pos[0][1] - 12), kinds, fill=(90, 90, 90), font=f, anchor="rb")
+    for (x, y), im, name in ((pos[0], a, "BEFORE"), (pos[1], b, "AFTER")):
+        out.paste(im, (x + 1, y))
+        d.rectangle([x, y - 1, x + im.width + 1, y + im.height], outline=(190, 190, 190), width=2)
+        _tdraw(d, x, y - head + 6, name, 26, NEUTRAL, bold=True)
     return out
 
 
 def overview_pairs(res: Result) -> list:
-    """The page pairs to show, one overview each: the first before page and the first after page
-    of each place, in the order of the places."""
+    """The page pairs to show, one overview each, in the order of the places: the k-th before page
+    of a place with its k-th after page, so that every page with a changed region is shown, also
+    the second page of a place that runs across a page break."""
     pairs: "OrderedDict" = OrderedDict()
     for pl in res.places:
-        pa = pl.regions["a"][0][0] if pl.regions["a"] else None
-        pb = pl.regions["b"][0][0] if pl.regions["b"] else None
-        pairs.setdefault((pa, pb), None)
+        ra, rb = [p for p, _ in pl.regions["a"]], [p for p, _ in pl.regions["b"]]
+        for k in range(max(len(ra), len(rb))):
+            pa = ra[min(k, len(ra) - 1)] if ra else None
+            pb = rb[min(k, len(rb) - 1)] if rb else None
+            pairs.setdefault((pa, pb), None)
     return list(pairs)
 
 
@@ -852,20 +957,22 @@ def overview(res: Result, pages: dict, mk: dict, pa, pb) -> Image.Image:
         panels.append((faded, k * s, p))
     W = sum(im.width for im, _, _ in panels) + 3 * GAP_PX
     H = head + max(im.height for im, _, _ in panels) + GAP_PX
-    sheet = Image.new("RGB", (W, H), (120, 120, 120))
+    sheet = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(sheet)
     x = GAP_PX
-    for (im, ks, p), side, doc, name in zip(panels, ("a", "b"), (res.a, res.b), ("before", "after")):
+    for (im, ks, p), side, doc, name in zip(panels, ("a", "b"), (res.a, res.b), ("BEFORE", "AFTER")):
         sheet.paste(im, (x, head))
-        title = f"{name}: {doc.label(p) if p is not None else '—'}   {ascii_if_no_font(Path(doc.name).name)}"
-        d.text((x, head - 14), title[:90], fill="white", font=font(28), anchor="lb")
+        d.rectangle([x - 1, head - 1, x + im.width, head + im.height], outline=(190, 190, 190), width=2)
+        _tdraw(d, x, head - 46, name, 26, NEUTRAL, bold=True)
         if p is not None:
             for pl in res.places:
                 for q, (x0, y0, x1, y1) in pl.regions[side]:
                     if q == p:
                         r = [x + x0 * ks, head + y0 * ks, x + x1 * ks, head + y1 * ks]
-                        d.rectangle(r, outline=PLACE_BOX, width=3)
-                        d.text((r[0] - 4, r[1]), str(pl.number), fill=PLACE_BOX, font=font(26), anchor="rt")
+                        d.rectangle(r, outline=NEUTRAL, width=4)
+                        tw = _tw(str(pl.number), 26)
+                        d.rectangle([r[0], r[1] - 36, r[0] + tw + 16, r[1]], fill=NEUTRAL)
+                        _tdraw(d, r[0] + 8, r[1] - 34, str(pl.number), 26, (255, 255, 255), bold=True)
         x += im.width + GAP_PX
     return sheet
 
@@ -873,55 +980,36 @@ def overview(res: Result, pages: dict, mk: dict, pa, pb) -> Image.Image:
 # ---------------------------------------------------------------------------------------------
 # 10 write
 
-def _short(s: str, n: int = 200) -> str:
-    return s if len(s) <= n else s[: n - 1] + "…"
+def _pg(doc: Doc, p: int) -> str:
+    """A page for the list: its printed number with its index in brackets, "i (1)", or the index."""
+    lab = doc.labels.get(p)
+    return f"{lab} ({p + 1})" if lab and lab != str(p + 1) else str(p + 1)
 
 
-def describe(res: Result, c: Change) -> str:
+def report(res: Result, exps: dict | None = None) -> str:
+    """The list for the agent that runs the tool: the two files, then one line per place with tabs
+    between the fields, then what was left out. It is short on purpose: the agent reads it to give
+    one reason per place, and does not need to open the report."""
     A, B = res.a, res.b
-    pa = ", ".join(A.label(p[0]) for p in c.spots["a"]) or "—"
-    pb = ", ".join(B.label(p[0]) for p in c.spots["b"]) or "—"
-    where = f"{pa} → {pb}"
-    if c.kind == "image":
-        return f"image     {where}   an embedded image {c.note}"
-    if c.kind == "box":
-        return f"box       {where}   {c.note}"
-    if c.kind == "moved":
-        return f"moved     {where}   \"{_short(text(B, c.b), 160)}\" ({len(c.b)} words)"
-    if c.kind == "resized":
-        return f"resized   {where}   \"{_short(text(B, c.b), 120)}\" ({c.note})"
-    j0, j1 = (c.b[0], c.b[-1] + 1) if c.b else (c.b_at or 0, c.b_at or 0)
-    before = text(B, range(max(0, j0 - 4), j0))
-    after = text(B, range(j1, min(len(B.units), j1 + 4)))
-    rem = f"[-{_short(text(A, c.a))}-]" if c.a else ""
-    add = f"{{+{_short(text(B, c.b))}+}}" if c.b else ""
-    return f"{c.kind:<9} {where}   {before} {rem}{add} {after}".rstrip()
-
-
-def report(res: Result) -> str:
-    A, B = res.a, res.b
-    lines = [res.versions]
-    for tag, d in (("before", A), ("after ", B)):
-        lines.append(f"{tag}  {d.name}   sha256 {d.sha[:12]}  {d.time}  {d.npages} page{'s' if d.npages != 1 else ''}")
+    lines = [f"{tag}\t{d.name}\t{d.npages} page{'s' if d.npages != 1 else ''}" for tag, d in (("before", A), ("after", B))]
     if res.identical:
-        lines += ["", "the inputs are identical"]
-        return "\n".join(lines) + "\n"
+        return "\n".join(lines + ["the inputs are identical"]) + "\n"
     if A.npages != B.npages:
         lines.append(f"page count changed: {A.npages} → {B.npages}")
-    kinds = Counter(c.kind for c in res.changes)
-    if res.changes:
-        lines.append(f"{len(res.places)} place{'s' if len(res.places) != 1 else ''}, {len(res.changes)} change"
-                     f"{'s' if len(res.changes) != 1 else ''}: " + ", ".join(f"{k} {v}" for k, v in sorted(kinds.items())))
-    else:
+    if not res.places:
         lines.append("no change in the words or the embedded images")
-    lines.append("")
-    for pl in res.places:
-        for c in pl.changes:
-            lines.append(f"{pl.number:>3}  {describe(res, c)}")
+    else:
+        exps = exps if exps is not None else explain(res)
+        lines.append("place\tbefore page\tafter page\tchange\tbefore text\tafter text")
+        for pl in res.places:
+            ex = exps[pl.number]
+            pa = ", ".join(_pg(A, p) for p, _ in pl.regions["a"]) or "-"
+            pb = ", ".join(_pg(B, p) for p, _ in pl.regions["b"]) or "-"
+            lines.append("\t".join([str(pl.number), pa, pb, ex.change, ex.before, ex.after]).rstrip("\t"))
     c = res.counts
-    lines += ["", f"not marked: {c['spacing-only runs']} spacing-only run{'s' if c['spacing-only runs'] != 1 else ''}, "
-                  f"{c['page numbers']} page numbers, {c['running heads']} running-head rows, "
-                  f"{c['leader dots']} leader dots (both documents)",
+    lines += [f"not marked: {c['spacing-only runs']} spacing-only run{'s' if c['spacing-only runs'] != 1 else ''}, "
+              f"{c['page numbers']} page numbers, {c['running heads']} running-head rows, "
+              f"{c['leader dots']} leader dots (both documents)",
               "not compared: changes in drawings that have no words"]
     return "\n".join(lines) + "\n"
 
@@ -930,21 +1018,27 @@ def report(res: Result) -> str:
 # 11 explain each place in words
 
 WORD_KINDS = ("removed", "added", "replaced")
-VERDICT = {"words": ("Words changed", (196, 40, 40)),
-           "figure": ("Figure changed", (214, 110, 0)),
-           "size": ("Size changed, same words", (40, 90, 220)),
-           "box": ("Marked by hand", (40, 90, 220)),
-           "layout": ("Layout only: no word changed", (105, 105, 105))}
-COUNT_PHRASE = {"words": "with changed words", "figure": "with a changed figure", "size": "with changed sizes",
-                "box": "marked by hand", "layout": "layout only (no word changed)"}
+VERDICT = ("words", "figure", "size", "box", "layout")
+COUNT_PHRASE = {"words": "with changed words", "figure": "with a changed image", "size": "with changed sizes",
+                "box": "marked by hand", "layout": "with moved text"}
+WORD_HEADING = {"replaced": "Words replaced", "removed and added": "Words removed and words added",
+                "removed": "Words removed", "added": "Words added", "spacing changed": "Spacing or punctuation changed"}
+IMAGE_CHANGE = {"replaced": "image changed", "added": "image added", "removed": "image removed"}
 
 
 @dataclass
 class Explanation:
     verdict: str                                   # a key of VERDICT
     sentences: list = field(default_factory=list)
-    zoom: object = None                            # an image: the area of a changed figure that differs
-    why: str = ""                                  # --explain / --note: why the change was made, from its author
+    why: str = ""                                  # --explain / --note: the agent's claim of why, or UNKNOWN
+    heading: str = ""                              # what the tool found, in fixed words: "“36” became “37”"
+    change: str = ""                               # the same as one word group for the list: "replaced"
+    before: str = ""                               # short text of the place on each side, for the list
+    after: str = ""
+
+    @property
+    def unknown(self) -> bool:
+        return self.why.strip().rstrip(".").lower() == UNKNOWN
 
 
 def _disp(s: str) -> str:
@@ -959,6 +1053,16 @@ def _q(s: str, n: int = 80) -> str:
 
 def _nw(n: int) -> str:
     return f"{n} word{'s' if n != 1 else ''}"
+
+
+def _clip(s: str, n: int = 48) -> str:
+    """One field of the list: no tab or line break, at most n characters, cut at a space, with "…"
+    where words were left out."""
+    s = " ".join(_disp(s).split())
+    if len(s) <= n:
+        return s
+    cut = s[: n - 1]
+    return (cut[: cut.rfind(" ")] if " " in cut[n // 2:] else cut) + "…"
 
 
 def moved_parts(res: Result) -> dict:
@@ -1096,54 +1200,51 @@ def _summary(kinds: list) -> str:
     return f"{len(kinds)} changes: {listed}."
 
 
-def _zoom(c: Change) -> tuple:
-    """For a replaced figure image: (picture, sentence). The same size: the whole images with the
-    area that differs boxed, and that area enlarged. Another size: the two images side by side."""
-    try:
-        a, b = (Image.open(f).convert("RGB") for f in (c.a_img, c.b_img))
-    except (OSError, TypeError, AttributeError):
-        return None, ""
-    panel = (IMG_W - 3 * GAP_PX) // 2
-    if a.size != b.size:
-        ims = [_fit(im, min(1.0, panel / im.width, 500 / im.height)) for im in (a, b)]
-        out = Image.new("RGB", (IMG_W, 50 + max(i.height for i in ims) + GAP_PX), "white")
-        d = ImageDraw.Draw(out)
-        for k, (im, name, col) in enumerate(zip(ims, ("before", "after"), (COLOR["del"], COLOR["add"]))):
-            x = GAP_PX + k * (panel + GAP_PX)
-            _tdraw(d, x, 6, f"{name}: the whole image", 26, col)
-            out.paste(im, (x, 50))
-        return out, f"The image size changed: {a.width} × {a.height} → {b.width} × {b.height} px."
-    box = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 40 else 0).getbbox()
-    if not box:
-        return None, "The two images differ only in faint colours."
-    pad = max(6, round(0.03 * max(a.size)))
-    x0, y0, x1, y1 = max(0, box[0] - pad), max(0, box[1] - pad), min(a.width, box[2] + pad), min(a.height, box[3] + pad)
-    s = min(1.0, panel / a.width, 380 / a.height)
-    z = min(4.0, panel / (x1 - x0), 220 / (y1 - y0))
-    head = 50
-    small = [_fit(im, s) for im in (a, b)]
-    crops = [im.crop((x0, y0, x1, y1)).resize((max(1, round((x1 - x0) * z)), max(1, round((y1 - y0) * z))), Image.LANCZOS)
-             for im in (a, b)]
-    out = Image.new("RGB", (IMG_W, 2 * head + small[0].height + crops[0].height + 2 * GAP_PX), "white")
-    d = ImageDraw.Draw(out)
-    for k, (sm, cr, name, col) in enumerate(zip(small, crops, ("before", "after"), (COLOR["del"], COLOR["add"]))):
-        x = GAP_PX + k * (panel + GAP_PX)
-        _tdraw(d, x, 6, f"{name}: the whole image", 26, col)
-        out.paste(sm, (x, head))
-        d.rectangle([x + x0 * s, head + y0 * s, x + x1 * s, head + y1 * s], outline=col, width=4)
-        y2 = head + sm.height + GAP_PX + head
-        _tdraw(d, x, y2 - head + 6, f"{name}: the boxed area, enlarged", 26, col)
-        out.paste(cr, (x, y2))
-        d.rectangle([x - 2, y2 - 2, x + cr.width + 1, y2 + cr.height + 1], outline=col, width=4)
-    share = (box[2] - box[0]) * (box[3] - box[1]) / (a.width * a.height)
-    return out, ("Only the boxed area of the image differs." if share < 0.5 else "Most of the image differs.")
+def _name(ex: Explanation, res: Result, pl: Place, edited: list, new_a: dict, new_b: dict, moved: dict) -> None:
+    """The heading, the change and the short texts of a place, from what the tool found only: no
+    word of the heading comes from the agent, so that a claim cannot rename a change."""
+    A, B = res.a, res.b
+    img = next((c for c in pl.changes if c.kind == "image"), None)
+    box = next((c for c in pl.changes if c.kind == "box"), None)
+    if img:
+        ex.change = IMAGE_CHANGE[img.note]
+        ex.heading = ex.change.capitalize()
+    elif box:
+        ex.change, ex.heading, ex.before, ex.after = "marked by hand", f"Marked by hand: {box.note}", box.note, box.note
+    elif edited:
+        spots = [(_spot(res, c, new_a[id(c)], new_b[id(c)])[0], new_a[id(c)], new_b[id(c)]) for c in edited]
+        kinds = {k for k, _, _ in spots}
+        if kinds <= {"spacing"}:
+            ex.change = "spacing changed"
+        elif kinds <= {"replacement", "number", "rewrite", "spacing"}:
+            ex.change = "replaced"
+        elif any(ua for _, ua, _ in spots) and any(ub for _, _, ub in spots):
+            ex.change = "removed and added"
+        else:
+            ex.change = "removed" if any(ua for _, ua, _ in spots) else "added"
+        ex.heading = WORD_HEADING[ex.change]
+        if len(spots) == 1 and spots[0][0] in ("replacement", "number"):
+            ex.heading = f"{_q(text(A, spots[0][1]), 40)} became {_q(text(B, spots[0][2]), 40)}"
+        elif len(spots) == 1 and spots[0][0] == "rewrite":
+            ex.heading = "Passage rewritten"
+        ex.before = " / ".join(text(A, ua) for _, ua, _ in spots if ua)
+        ex.after = " / ".join(text(B, ub) for _, _, ub in spots if ub)
+    elif any(c.kind == "resized" for c in pl.changes):
+        c = next(c for c in pl.changes if c.kind == "resized")
+        ex.change, ex.heading, ex.before, ex.after = "resized", "Same words, another size", text(A, c.a), text(B, c.b)
+    else:
+        ex.change, ex.heading = "moved", "Same words, different position"
+        ua = [u for c in pl.changes for u in (c.a if c.kind == "moved" else moved.get(id(c), (set(), set()))[0])]
+        ub = [u for c in pl.changes for u in (c.b if c.kind == "moved" else moved.get(id(c), (set(), set()))[1])]
+        ex.before, ex.after = text(A, sorted(ua)), text(B, sorted(ub))
+    ex.before, ex.after = _clip(ex.before), _clip(ex.after)
 
 
 def explain(res: Result, whys: dict | None = None, moved: dict | None = None) -> dict:
-    """Place number -> Explanation: why the change was made, from whys (the --explain file and
-    --note, written by the person or agent who made the changes; the tool cannot know a reason),
-    a verdict, and a short summary of what changed. The page images on the left already show what
-    changed, so the summary is one line and does not repeat the marked text."""
+    """Place number -> Explanation: the agent's claim of why, from whys (the --explain file and
+    --note; the tool cannot know a reason, and the claim can be "unknown"), a verdict, a heading
+    and a short summary of what changed. The crops already show what changed, so the summary is
+    one line and does not repeat the marked text."""
     moved = moved_parts(res) if moved is None else moved
     place_of = {id(c): pl.number for pl in res.places for c in pl.changes}
     out = {}
@@ -1157,13 +1258,15 @@ def explain(res: Result, whys: dict | None = None, moved: dict | None = None) ->
                    else "size" if "resized" in kinds else "layout")
         ex = Explanation(verdict, why=(whys or {}).get(pl.number, ""))
         s = ex.sentences
+        _name(ex, res, pl, edited, new_a, new_b, moved)
         for c in pl.changes:
             if c.kind == "image":
                 s.append({"replaced": "The figure image changed.", "added": "A new figure image.",
                           "removed": "A figure image was removed."}[c.note])
                 if c.note == "replaced":
-                    ex.zoom, more = _zoom(c)
-                    s += [more] if more else []
+                    area = image_area(c)
+                    if area and (area[2] - area[0]) * (area[3] - area[1]) < 0.5:
+                        s.append("Only the framed area of the image differs.")
             elif c.kind == "box":
                 s.append(f"Marked by hand: “{c.note}”. visdiff does not compare the lines of a drawing.")
         edited.sort(key=lambda c: (c.b[0] if c.b else (c.b_at or 0), c.a[0] if c.a else (c.a_at or 0)))
@@ -1176,12 +1279,12 @@ def explain(res: Result, whys: dict | None = None, moved: dict | None = None) ->
         if n_moved:
             refs = sorted({place_of[d] for c in words for d in moved[id(c)][2]})
             where = ", ".join("this place" if r == pl.number else f"place {r}" for r in refs)
-            s.append(f"{_nw(n_moved)} only moved: the other side has them at {where}. They are blue, not red or green.")
+            s.append(f"{_nw(n_moved)} only moved: the other side has them at {where}.")
         exact = [c for c in pl.changes if c.kind == "moved"]
         if exact:
             s.append(f"{_nw(sum(len(c.b) for c in exact))} moved to another place in the reading order.")
         if verdict == "layout":
-            s.append("No word changed. The text flow moved these words, for example past a table or a figure.")
+            s.append("The same words are on both sides, at another position.")
         for c in pl.changes:
             if c.kind == "resized":
                 s.append(f"{_nw(len(c.b))} have another size ({c.note}).")
@@ -1199,7 +1302,8 @@ STYLES = {  # text colour, background, struck out, bold
     "del": ((170, 25, 25), (252, 214, 214), True, False), "add": ((15, 115, 45), (208, 240, 214), False, False),
     "move": ((35, 75, 195), (214, 224, 251), False, False), "gap": ((140, 140, 140), None, False, False),
     "head": ((20, 20, 20), None, False, True), "label": ((110, 110, 110), None, False, False),
-    "missing": ((180, 90, 0), None, False, False)}
+    "missing": ((180, 90, 0), None, False, False), "unknown": ((170, 80, 0), None, False, True),
+    "claim": ((25, 25, 25), None, False, False), "claimlab": ((80, 80, 90), None, False, True)}
 
 
 @functools.lru_cache(maxsize=None)
@@ -1344,31 +1448,50 @@ class Column:
         return im
 
 
-def _explanation_column(pl: Place, res: Result, ex: Explanation) -> Image.Image:
-    col = Column(TEXT_W)
-    pa = ", ".join(res.a.label(p) for p, _ in pl.regions["a"]) or "—"
-    pb = ", ".join(res.b.label(p) for p, _ in pl.regions["b"]) or "—"
-    col.text([(f"Place {pl.number}", "head")], size=40, after=0)
-    col.plain(f"before {pa}  →  after {pb}", "label", size=24, after=14)
-    col.badge(*VERDICT[ex.verdict])
-    if ex.why or ex.verdict != "layout":
-        col.plain("Why", "head", size=30, after=4)
-        if ex.why:
-            col.plain(_disp(ex.why), after=18)
-        else:
-            col.plain("No explanation was given for this place. Give one with --explain.", "missing", after=18)
-    col.plain("What changed", "label", size=23, after=2)
-    for s in ex.sentences:
-        col.plain(s, "ctx", size=24, after=6)
-    return col.render(CONTENT_H)
+def _pages_of(res: Result, pl: Place, side: str) -> str:
+    doc = res.a if side == "a" else res.b
+    return ", ".join(doc.label(p) for p, _ in pl.regions[side]) or "—"
+
+
+def _claim(ex: Explanation, width: int) -> Image.Image:
+    """The agent's claim in a grey box under the evidence, or "Reason unknown". The label is as easy
+    to read as the claim, so that a reader cannot take the claim for something the tool found."""
+    col = Column(width - 48)
+    if ex.unknown:
+        col.plain("Reason unknown", "unknown", size=30, after=4)
+        col.plain("The agent that ran visdiff did not know why this change was made.", "plain", size=28, after=0)
+    else:
+        col.plain("Agent's claim", "claimlab", size=28, after=4)
+        col.plain(_disp(ex.why), "claim", size=30, after=0)
+    inner = col.render(CONTENT_H)
+    out = Image.new("RGB", (width, inner.height + 40), (244, 244, 246))
+    ImageDraw.Draw(out).rectangle([0, 0, 7, out.height], fill=(170, 80, 0) if ex.unknown else (150, 150, 160))
+    out.paste(Image.new("RGB", inner.size, (244, 244, 246)), (32, 20))
+    mask = inner.convert("L").point(lambda v: 255 if v < 250 else 0)
+    out.paste(inner, (32, 20), mask)
+    return out
+
+
+def _vstack(*ims: Image.Image, gap: int = 18) -> Image.Image:
+    out = Image.new("RGB", (max(i.width for i in ims), sum(i.height for i in ims) + gap * (len(ims) - 1)), "white")
+    y = 0
+    for i in ims:
+        out.paste(i, (0, y))
+        y += i.height + gap
+    return out
 
 
 class Book:
-    """Report pages of PAGE_W x PAGE_H px: rows are put one under the other, and a row that does
-    not fit starts a new page."""
+    """Report pages of PAGE_W x PAGE_H px. Blocks are put one under the other across the content
+    width, and a block that does not fit starts a new page. The links and bookmarks are collected
+    here and written into the PDF."""
 
     def __init__(self, foot: str):
         self.pages, self.page, self.y, self.foot = [], None, 0, foot
+        self.links: list = []       # (page index, (x0, y0, x1, y1) px, target page index)
+        self.outline: list = []     # (title, page index)
+        self.place_page: dict = {}  # place number -> page index
+        self.index_rows: list = []  # (page index, y, place number) of the rows of the index
 
     def new(self) -> None:
         self.page = Image.new("RGB", (PAGE_W, PAGE_H), "white")
@@ -1378,26 +1501,23 @@ class Book:
     def room(self) -> int:
         return PAGE_H - MARGIN - FOOT - self.y
 
-    def heading(self, title: str, sub: str = "", need: int = 300) -> None:
-        """A section title; it starts a new page when less than `need` px would stay under it."""
-        col = Column(PAGE_W - 2 * MARGIN)
-        col.text([(title, "head")], size=46, after=6)
-        if sub:
-            col.plain(sub, "label", size=28, after=10)
-        if self.page is None or self.room() < col.y + need:
+    def put(self, im: Image.Image, rule: bool = True) -> tuple:
+        """(page index, y) of the block."""
+        if self.page is None or im.height > self.room():
             self.new()
-        self.page.paste(col.render(CONTENT_H), (MARGIN, self.y))
-        self.y += col.y + 16
-
-    def row(self, left: Image.Image, right: Image.Image) -> None:
-        h = max(left.height, right.height)
-        if self.page is None or h > self.room():
-            self.new()
-        self.page.paste(left, (MARGIN, self.y))
-        self.page.paste(right, (PAGE_W - MARGIN - TEXT_W, self.y))
-        self.y += h + ROW_GAP // 2
-        ImageDraw.Draw(self.page).line([(MARGIN, self.y), (PAGE_W - MARGIN, self.y)], fill=(205, 205, 205), width=2)
+        self.page.paste(im, (MARGIN, self.y))
+        at = (len(self.pages) - 1, self.y)
+        self.y += im.height + ROW_GAP // 2
+        if rule:
+            ImageDraw.Draw(self.page).line([(MARGIN, self.y), (PAGE_W - MARGIN, self.y)], fill=(215, 215, 215), width=2)
         self.y += ROW_GAP // 2
+        return at
+
+    def link(self, page: int, x: float, y: float, text: str, size: int, target: int) -> None:
+        """A blue text that opens another report page."""
+        d = ImageDraw.Draw(self.pages[page])
+        x1 = _tdraw(d, x, y, text, size, (35, 85, 200))
+        self.links.append((page, (x, y, x1, y + round(size * 1.3)), target))
 
     def finish(self) -> None:
         n = len(self.pages)
@@ -1409,31 +1529,36 @@ class Book:
             _tdraw(d, PAGE_W - MARGIN - _tw(right, 22), y, right, 22, (140, 140, 140))
 
 
-def _vstack(a: Image.Image, b: Image.Image) -> Image.Image:
-    out = Image.new("RGB", (max(a.width, b.width), a.height + GAP_PX + b.height), "white")
-    out.paste(a, (0, 0))
-    out.paste(b, (0, a.height + GAP_PX))
-    return out
-
-
-def _place_rows(book: Book, pl: Place, res: Result, ex: Explanation, img: Image.Image, max_h: int) -> None:
-    """One place: its image on the left, its explanation on the right. An image too tall for a page
-    goes on in the next rows."""
-    s = min(1.0, IMG_W / img.width, max_h / img.height) if max_h < CONTENT_H else min(1.0, IMG_W / img.width)
-    if img.height * s > CONTENT_H and img.height * s <= 1.4 * CONTENT_H:
-        s *= CONTENT_H / (img.height * s)          # a little too tall: a little smaller, not cut
-    left = _fit(img, s)
-    if ex.zoom is not None:
-        left = _vstack(left, ex.zoom)
-    right = _explanation_column(pl, res, ex)
-    for k, y in enumerate(range(0, left.height, CONTENT_H)):
-        part = left.crop((0, y, left.width, min(left.height, y + CONTENT_H)))
-        if k == 0:
-            book.row(part, right)
-        else:
-            col = Column(TEXT_W)
-            col.plain(f"Place {pl.number}, continued", "label", size=26)
-            book.row(part, col.render(CONTENT_H))
+def place_block(book: Book, pl: Place, res: Result, ex: Explanation, img: Image.Image) -> None:
+    """One place: what the tool found as the heading, the marked crops, the tool's own lines, and
+    the agent's claim last. A place taller than a page goes on onto the next pages."""
+    head = Column(CONTENT_W)
+    head.text([(ex.heading, "head")], size=40, after=2)
+    sub = f"Place {pl.number}  ·  before {_pages_of(res, pl, 'a')}  →  after {_pages_of(res, pl, 'b')}"
+    head.plain(sub, "label", size=26, after=12)
+    hi = head.render(CONTENT_H)
+    found = Column(CONTENT_W)
+    for s in ex.sentences:
+        if ex.heading.strip("“”") not in s:        # a sentence that only repeats the heading is left out
+            found.plain(s, "ctx", size=26, after=4)
+    parts = [hi, _fit(img, min(1.0, CONTENT_W / img.width))]
+    if found.y:
+        parts.append(found.render(CONTENT_H))
+    parts.append(_claim(ex, CONTENT_W))
+    fixed = sum(p.height for p in parts) - parts[1].height + 18 * (len(parts) - 1)
+    if CONTENT_H < fixed + parts[1].height <= 1.4 * CONTENT_H and CONTENT_H - fixed > 0.5 * parts[1].height:
+        parts[1] = _fit(parts[1], (CONTENT_H - fixed) / parts[1].height)   # a little too tall: a little smaller
+    block = _vstack(*parts)
+    first = None
+    for y in range(0, block.height, CONTENT_H):
+        part = block.crop((0, y, block.width, min(block.height, y + CONTENT_H)))
+        at = book.put(part, rule=y + CONTENT_H >= block.height)
+        first = first or at
+    page, top = first
+    book.place_page[pl.number] = page
+    book.outline.append((f"Place {pl.number}: {ex.heading}", page))
+    back = "Back to the summary"
+    book.link(page, PAGE_W - MARGIN - _tw(back, 26), top + round(40 * 1.42) + 4, back, 26, 0)
 
 
 def _middle(s: str, width: int, size: int) -> str:
@@ -1445,89 +1570,132 @@ def _middle(s: str, width: int, size: int) -> str:
     return s[:k // 2] + " … " + s[-(k // 2):]
 
 
-def cover(book: Book, res: Result, exps: dict) -> None:
-    """The first page: the two files, the numbers, the colour key, how to read, and the index."""
+INDEX_COLS = (150, 1250, 760)                      # place, detected change, printed pages; the report page takes the rest
+
+
+def cover(book: Book, res: Result, exps: dict, source: str) -> int:
+    """The first page: the two files, the counts, how to read, where the reasons come from, the
+    marks, and the index. Returns the free height under the index on the first page."""
     A, B = res.a, res.b
-    W = PAGE_W - 2 * MARGIN
+    W = CONTENT_W
     book.new()
     d = ImageDraw.Draw(book.page)
     y = MARGIN
-    _tdraw(d, MARGIN, y, "What changed between the two PDFs", 58, (20, 20, 20), bold=True)
+    _tdraw(d, MARGIN, y, "Document changes", 58, (20, 20, 20), bold=True)
     y += 92
     bw = (W - 40) // 2
-    for k, (doc, name, col) in enumerate(((A, "Before", COLOR["del"]), (B, "After", COLOR["add"]))):
+    for k, (doc, name) in enumerate(((A, "Before"), (B, "After"))):
         x = MARGIN + k * (bw + 40)
-        d.rounded_rectangle([x, y, x + bw, y + 176], radius=14, outline=col, width=4)
-        _tdraw(d, x + 26, y + 18, name, 34, col, bold=True)
-        _tdraw(d, x + 26, y + 70, _middle(ascii_if_no_font(doc.name), bw - 52, 26), 26, (30, 30, 30))
-        _tdraw(d, x + 26, y + 116, f"{doc.npages} page{'s' if doc.npages != 1 else ''}  ·  {doc.time}  ·  "
-                                   f"SHA-256 {doc.sha[:12]}", 24, (105, 105, 105))
-    y += 210
+        d.rounded_rectangle([x, y, x + bw, y + 150], radius=14, outline=(190, 190, 190), width=3)
+        _tdraw(d, x + 26, y + 16, name, 30, NEUTRAL, bold=True)
+        _tdraw(d, x + 160, y + 18, _middle(ascii_if_no_font(doc.name), bw - 190, 28), 28, (30, 30, 30))
+        _tdraw(d, x + 26, y + 84, f"{doc.npages} page{'s' if doc.npages != 1 else ''}  ·  {doc.time}  ·  "
+                                  f"SHA-256 {doc.sha[:12]}", 24, (105, 105, 105))
+    y += 180
     cnt = Counter(e.verdict for e in exps.values())
-    if res.places:
-        parts = [f"{cnt[k]} {COUNT_PHRASE[k]}" for k in ("words", "figure", "size", "box", "layout") if cnt[k]]
-        head = f"{len(res.places)} place{'s' if len(res.places) != 1 else ''}: " + ", ".join(parts) + "."
-    else:
-        head = "No change in the words or the embedded images."
     col = Column(W)
-    col.plain(head, "head", size=40, after=8)
+    if res.places:
+        parts = [f"{cnt[k]} {COUNT_PHRASE[k]}" for k in VERDICT if cnt[k]]
+        col.plain(f"{len(res.places)} place{'s' if len(res.places) != 1 else ''}  ·  " + "  ·  ".join(parts), "head", size=40, after=8)
+    else:
+        col.plain("No change in the words or the embedded images.", "head", size=40, after=8)
     if A.npages != B.npages:
         col.plain(f"The page count changed: {A.npages} → {B.npages}.", "plain", size=30, after=8)
-    col.plain("Each place shows the before page on the left and the after page on the right, with the "
-              "changes marked. Beside it is why the change was made, as its author explained it, and one "
-              "line on what changed. Places with changed words or figures come "
-              "first, in page order. Layout-only places follow: the same words at another place, which you "
-              "can skip. The page overviews at the end show where each place is on its page.", "plain", size=28, after=10)
     book.page.paste(col.render(CONTENT_H), (MARGIN, y))
-    y += col.y + 10
+    y += col.y + 6
+    unknown = sum(e.unknown for e in exps.values())
+    given = len(exps) - unknown
+    hint = Column(W - 60)
+    hint.plain("Read the marked page first. Then check the agent's claim under it.", "plain", size=30, after=6)
+    hint.plain(f"The claims come from {source}: {given} given, {unknown} unknown. visdiff found the changes; "
+               "it cannot check the claims.", "plain", size=26, after=0)
+    hi = hint.render(CONTENT_H)
+    d.rounded_rectangle([MARGIN, y, MARGIN + W, y + hi.height + 36], radius=12, fill=(244, 244, 246))
+    book.page.paste(hi, (MARGIN + 30, y + 18), hi.convert("L").point(lambda v: 255 if v < 250 else 0))
+    y += hi.height + 60
     x = MARGIN
-    for label, kind in (("removed", "del"), ("added", "add"), ("moved, or another size", "move"),
-                        ("a figure image that changed", "image")):
-        c = COLOR[kind]
-        if kind == "image":
-            d.rectangle([x, y + 6, x + 52, y + 36], outline=c, width=5)
+    lw = 3
+    for label, kind in (("removed", "del"), ("added", "add"), ("moved", "move"), ("changed image area", "image"),
+                        ("place number and border", "place")):
+        c = COLOR.get(kind, NEUTRAL)
+        if kind == "del":
+            d.rectangle([x, y + 8, x + 60, y + 36], fill=tuple(int(v * 0.25 + 255 * 0.75) for v in c))
+            d.line([(x, y + 22), (x + 60, y + 22)], fill=c, width=2 * lw)
+        elif kind == "add":
+            d.rectangle([x, y + 8, x + 60, y + 36], fill=tuple(int(v * 0.25 + 255 * 0.75) for v in c))
+            d.line([(x, y + 40), (x + 60, y + 40)], fill=c, width=2 * lw)
+        elif kind == "move":
+            d.rectangle([x, y + 8, x + 60, y + 36], fill=tuple(int(v * 0.18 + 255 * 0.82) for v in c), outline=c, width=lw)
+        elif kind == "image":
+            d.rectangle([x, y + 6, x + 60, y + 38], outline=c, width=3 * lw)
         else:
-            d.rectangle([x, y + 6, x + 52, y + 36], fill=tuple(int(v * 0.3 + 255 * 0.7) for v in c), outline=c, width=3)
-        x = _tdraw(d, x + 66, y + 4, label, 28, (40, 40, 40)) + 60
+            d.rectangle([x, y + 6, x + 60, y + 38], outline=c, width=lw + 1)
+            d.rectangle([x, y + 6, x + 22, y + 22], fill=c)
+        x = _tdraw(d, x + 74, y + 4, label, 28, (40, 40, 40)) + 56
     y += 70
     foot = [res.versions,
             f"Not marked: {res.counts['spacing-only runs']} spacing-only runs, {res.counts['page numbers']} page numbers, "
             f"{res.counts['running heads']} running-head rows, {res.counts['leader dots']} leader dots (both documents). "
-            "Not compared: the lines of drawings that have no words; a changed figure image is found as a whole."]
+            "Not compared: the lines of drawings that have no words."]
     foot_h = 2 * 40 + 20
-    rows = [(pl, exps[pl.number]) for pl in res.places]
-    cols = (150, 380, 520)                         # place, pages, verdict; the summary takes the rest
+    xs = [MARGIN, MARGIN + INDEX_COLS[0], MARGIN + sum(INDEX_COLS[:2]), MARGIN + sum(INDEX_COLS)]
 
     def header(y):
-        for (label, dx) in zip(("Place", "Before → after", "What", "Summary"), (0, cols[0], cols[0] + cols[1], sum(cols))):
-            _tdraw(d, MARGIN + dx, y, label, 26, (110, 110, 110), bold=True)
-        d.line([(MARGIN, y + 44), (PAGE_W - MARGIN, y + 44)], fill=(180, 180, 180), width=2)
+        for label, x in zip(("Place", "What the tool found", "Printed page, before → after", "Report page"), xs):
+            _tdraw(d, x, y, label, 26, (110, 110, 110), bold=True)
+        d.line([(MARGIN, y + 44), (PAGE_W - MARGIN, y + 44)], fill=(190, 190, 190), width=2)
         return y + 54
-    if rows:
+    if res.places:
         y = header(y)
-    for i, (pl, ex) in enumerate(rows):
+    for pl in res.places:
+        ex = exps[pl.number]
         limit = PAGE_H - MARGIN - FOOT - (foot_h if len(book.pages) == 1 else 0)
-        if y + 44 > limit:
+        if y + 46 > limit:
             book.new()
             d = ImageDraw.Draw(book.page)
             _tdraw(d, MARGIN, MARGIN, "Index, continued", 34, (20, 20, 20), bold=True)
             y = header(MARGIN + 64)
-        label, color = VERDICT[ex.verdict]
-        pa = ", ".join(A.label(p) for p, _ in pl.regions["a"]) or "—"
-        pb = ", ".join(B.label(p) for p, _ in pl.regions["b"]) or "—"
-        _tdraw(d, MARGIN, y, str(pl.number), 26, (20, 20, 20), bold=True)
-        _tdraw(d, MARGIN + cols[0], y, _shorten_line(f"{pa} → {pb}", cols[1] - 20, 26), 26, (60, 60, 60))
-        d.rounded_rectangle([MARGIN + cols[0] + cols[1], y + 2, MARGIN + cols[0] + cols[1] + 14, y + 30], radius=4, fill=color)
-        _tdraw(d, MARGIN + cols[0] + cols[1] + 26, y, _shorten_line(label, cols[2] - 40, 26), 26, color)
-        summary = ex.why or (ex.sentences[0] if ex.sentences else "")
-        _tdraw(d, MARGIN + sum(cols), y, _shorten_line(_disp(summary), W - sum(cols), 26), 26, (40, 40, 40))
-        y += 44
+        _tdraw(d, xs[0], y, str(pl.number), 28, (20, 20, 20), bold=True)
+        _tdraw(d, xs[1], y, _shorten_line(ex.heading, INDEX_COLS[1] - 30, 28), 28, (30, 30, 30))
+        _tdraw(d, xs[2], y, _shorten_line(f"{_pages_of(res, pl, 'a')} → {_pages_of(res, pl, 'b')}", INDEX_COLS[2] - 30, 26),
+               26, (70, 70, 70))
+        book.index_rows.append((len(book.pages) - 1, y, pl.number))
+        y += 46
     fd = ImageDraw.Draw(book.pages[0])
     fy = PAGE_H - MARGIN - FOOT - foot_h + 20
     for line in foot:
         _tdraw(fd, MARGIN, fy, _shorten_line(line, W, 22), 22, (130, 130, 130))
         fy += 40
-    book.y = PAGE_H                                # the places start on a new page
+    free = (PAGE_H - MARGIN - FOOT - foot_h - y - 30) if len(book.pages) == 1 else 0
+    book.y = y + 20
+    return free
+
+
+def where_to_look(book: Book, res: Result, pair: tuple, im: Image.Image, max_h: int, links: bool) -> None:
+    """One page overview with its title, at the current place of the book, and links to the places
+    that it shows."""
+    pa, pb = pair
+    title = (f"Where to look  ·  before {res.a.label(pa) if pa is not None else '—'}  ·  "
+             f"after {res.b.label(pb) if pb is not None else '—'}")
+    d = ImageDraw.Draw(book.page)
+    _tdraw(d, MARGIN, book.y, title, 34, (20, 20, 20), bold=True)
+    y = book.y + 60
+    s = min(1.0, CONTENT_W / im.width, (max_h - 130) / im.height)
+    small = _fit(im, s)
+    book.page.paste(small, (MARGIN + (CONTENT_W - small.width) // 2, y))
+    y += small.height + 14
+    if links:
+        shown = [pl.number for pl in res.places if any(p == pa for p, _ in pl.regions["a"]) or
+                 any(p == pb for p, _ in pl.regions["b"])]
+        x = MARGIN
+        page = len(book.pages) - 1
+        for n in shown:
+            if n in book.place_page:
+                x = _tdraw(d, x, y, f"Place {n}: ", 26, (70, 70, 70))
+                label = f"report page {book.place_page[n] + 1}"
+                book.link(page, x, y, label, 26, book.place_page[n])
+                x += _tw(label, 26) + 40
+    book.y = y + 50
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1567,13 +1735,25 @@ def _pdf_text(s: str) -> bytes:
     return b"<FEFF" + s.encode("utf-16-be").hex().upper().encode() + b">"
 
 
-def write_pdf(pages: list, path: Path, title: str) -> None:
+def write_pdf(pages: list, path: Path, title: str, links: list = (), outline: list = ()) -> None:
     """Each page image as one page of a PDF at PAGE_DPI. The rows are compressed without loss, so
-    the text in the images stays sharp (JPEG, Pillow's own PDF writer, blurs it)."""
+    the text in the images stays sharp (JPEG, Pillow's own PDF writer, blurs it). links are
+    (page, (x0, y0, x1, y1) in px, target page): areas that open another page. outline is
+    (title, page): the bookmarks of the viewer."""
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
         parts = list(ex.map(_png_parts, pages))
     objs, kids = [b"", b""], []
-    for w, h, bits, plte, data in parts:
+
+    def page_obj(k):                               # each page is 3 objects: image, content, page
+        return 5 + 3 * k
+    annots: dict = {}
+    for page, (x0, y0, x1, y1), target in links:
+        h = parts[page][1] * 72 / PAGE_DPI
+        k = 72 / PAGE_DPI
+        annots.setdefault(page, []).append(
+            b"<< /Type /Annot /Subtype /Link /Rect [%.2f %.2f %.2f %.2f] /Border [0 0 0] /Dest [%d 0 R /Fit] >>"
+            % (x0 * k, h - y1 * k, x1 * k, h - y0 * k, page_obj(target)))
+    for k, (w, h, bits, plte, data) in enumerate(parts):
         pw, ph = w * 72 / PAGE_DPI, h * 72 / PAGE_DPI
         space = b"[/Indexed /DeviceRGB %d <%s>]" % (len(plte) // 3 - 1, plte.hex().upper().encode())
         objs.append(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s "
@@ -1582,10 +1762,24 @@ def write_pdf(pages: list, path: Path, title: str) -> None:
                     + data + b"\nendstream")
         content = b"q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q" % (pw, ph)
         objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+        an = b" /Annots [" + b" ".join(annots[k]) + b"]" if k in annots else b""
         objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << /Im0 %d 0 R >> >> "
-                    b"/Contents %d 0 R >>" % (pw, ph, len(objs) - 1, len(objs)))
+                    b"/Contents %d 0 R%s >>" % (pw, ph, len(objs) - 1, len(objs), an))
         kids.append(len(objs))
-    objs[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+        assert kids[-1] == page_obj(k)
+    catalog = b"<< /Type /Catalog /Pages 2 0 R"
+    if outline:
+        root = len(objs) + 1
+        n = len(outline)
+        objs.append(b"<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count %d >>" % (root + 1, root + n, n))
+        for i, (name, page) in enumerate(outline):
+            me = root + 1 + i
+            prev = b" /Prev %d 0 R" % (me - 1) if i else b""
+            nxt = b" /Next %d 0 R" % (me + 1) if i < n - 1 else b""
+            objs.append(b"<< /Title " + _pdf_text(name) + b" /Parent %d 0 R%s%s /Dest [%d 0 R /Fit] >>"
+                        % (root, prev, nxt, page_obj(page)))
+        catalog += b" /Outlines %d 0 R /PageMode /UseOutlines" % root
+    objs[0] = catalog + b" >>"
     objs[1] = b"<< /Type /Pages /Kids [" + b" ".join(b"%d 0 R" % k for k in kids) + b"] /Count %d >>" % len(kids)
     objs.append(b"<< /Title " + _pdf_text(title) + b" /Producer (visdiff " + VERSION.encode() + b") >>")
     out, offsets = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"), []
@@ -1601,9 +1795,10 @@ def write_pdf(pages: list, path: Path, title: str) -> None:
     tmp.replace(path)                              # a reader never sees a half-written file
 
 
-def write(res: Result, out: Path, tmp: Path, whys: dict | None = None) -> Path | None:
-    """The report PDF: the summary page with the index, the places with changed words or figures,
-    the layout-only places, and the page overviews. No file for identical inputs."""
+def write(res: Result, out: Path, tmp: Path, whys: dict | None = None, source: str = "the --explain file",
+          moved: dict | None = None, exps: dict | None = None) -> Path | None:
+    """The report PDF: the summary page with the index and the first page overview, then each
+    place in page order, then the other page overviews. No file for identical inputs."""
     path = out if out.suffix.lower() == ".pdf" else out / "visdiff.pdf"
     if out.suffix.lower() != ".pdf" and out.is_dir():
         for old in [*out.glob("overview-*.png"), *out.glob("place-*.png"), *out.glob("changes.txt")]:
@@ -1611,51 +1806,39 @@ def write(res: Result, out: Path, tmp: Path, whys: dict | None = None) -> Path |
     if res.identical:
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
-    moved = moved_parts(res)
-    exps = explain(res, whys, moved)
-    res.unexplained = [n for n, e in exps.items() if e.verdict != "layout" and not e.why]
+    moved = moved_parts(res) if moved is None else moved
+    exps = explain(res, whys, moved) if exps is None else exps
+    res.unexplained = [n for n, e in exps.items() if not e.why]
     book = Book(f"visdiff  ·  {Path(res.a.name).name}  →  {Path(res.b.name).name}")
-    cover(book, res, exps)
+    free = cover(book, res, exps, source)
     if res.places:
         need_pages = {"a": {p for pl in res.places for p, _ in pl.regions["a"]},
                       "b": {p for pl in res.places for p, _ in pl.regions["b"]}}
         pages = {"a": Pages(res.a, need_pages["a"], tmp, "a"), "b": Pages(res.b, need_pages["b"], tmp, "b")}
         mk = {"a": marks(res, "a", moved), "b": marks(res, "b", moved)}
+        pairs = overview_pairs(res)
         # Pillow and zlib release the interpreter lock, so the images are made in threads
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
             placed = list(ex.map(lambda pl: place_image(pl, res, pages, mk), res.places))
-            views = list(ex.map(lambda pair: overview(res, pages, mk, *pair), overview_pairs(res)))
-        imgs = {pl.number: im for pl, im in zip(res.places, placed)}
-        main = [pl for pl in res.places if exps[pl.number].verdict != "layout"]
-        rest = [pl for pl in res.places if exps[pl.number].verdict == "layout"]
-        if main:
-            book.heading("Changed words and figures",
-                         f"{len(main)} place{'s' if len(main) != 1 else ''}, in page order. Before page on the left, "
-                         "after page on the right. Red: removed. Green: added. Blue: moved. Orange: a figure image "
-                         "that changed.")
-            for pl in main:
-                _place_rows(book, pl, res, exps[pl.number], imgs[pl.number], CONTENT_H)
-        if rest:
-            book.heading("Layout only: no word changed",
-                         f"{len(rest)} place{'s' if len(rest) != 1 else ''}. The same words are on both sides: the text "
-                         "flow moved them, for example past a table or a figure. You can skip these places.")
-            for pl in rest:
-                _place_rows(book, pl, res, exps[pl.number], imgs[pl.number], LAYOUT_MAX_H)
-        book.heading("Page overviews", "One image for each changed page pair: the before page on the left, the "
-                     "after page on the right. Each place is boxed and numbered.", need=int(0.6 * CONTENT_H))
-        for k, im in enumerate(views, 1):
-            if k > 1 or book.room() < 0.6 * CONTENT_H:
-                book.new()
-            s = min(1.0, (PAGE_W - 2 * MARGIN) / im.width, (book.room() - 60) / im.height)
-            col = Column(PAGE_W - 2 * MARGIN)
-            col.plain(f"Overview {k} of {len(views)}", "label", size=26, after=6)
-            book.page.paste(col.render(100), (MARGIN, book.y))
-            book.y += col.y
-            small = _fit(im, s)
-            book.page.paste(small, (MARGIN + (PAGE_W - 2 * MARGIN - small.width) // 2, book.y))
-            book.y += small.height + ROW_GAP
+            views = list(ex.map(lambda pair: overview(res, pages, mk, *pair), pairs))
+        on_cover = free >= 700                     # the first overview fits under the index
+        if on_cover:
+            where_to_look(book, res, pairs[0], views[0], free, links=False)
+        book.y = PAGE_H                            # the places start on a new page
+        for pl, im in zip(res.places, placed):
+            place_block(book, pl, res, exps[pl.number], im)
+        for k, (pair, im) in enumerate(zip(pairs, views)):
+            if k == 0 and on_cover:
+                continue
+            book.new()
+            where_to_look(book, res, pair, im, CONTENT_H, links=True)
+            book.outline.append((f"Where to look: before {res.a.label(pair[0]) if pair[0] is not None else '—'}",
+                                 len(book.pages) - 1))
+        x = MARGIN + sum(INDEX_COLS)
+        for page, y, n in book.index_rows:
+            book.link(page, x, y, f"page {book.place_page[n] + 1}", 28, book.place_page[n])
     book.finish()
-    write_pdf(book.pages, path, f"visdiff: {Path(res.a.name).name} → {Path(res.b.name).name}")
+    write_pdf(book.pages, path, f"visdiff: {Path(res.a.name).name} → {Path(res.b.name).name}", book.links, book.outline)
     return path
 
 
@@ -1700,12 +1883,12 @@ def main(argv: list | None = None) -> int:
                          "visdiff.pdf (default: a new file under the temporary folder)")
     ap.add_argument("--open", action="store_true", help="open the PDF in the default viewer")
     ap.add_argument("--explain", type=Path, metavar="FILE",
-                    help="required when the PDFs differ: why each change was made, written by the person or agent "
-                         "who made it, one line per place, 'PLACE: text', where PLACE is a number, a range 4-9 or a "
-                         "list 3,5,7-9. Every place with changed words or figures needs a line. Place numbers are "
-                         "those of a first run without --explain, which prints them and writes no report")
+                    help="required when the PDFs differ: one line per place, 'PLACE: reason', or 'PLACE: unknown' "
+                         "when the reason is not known. PLACE is a number, a range 4-9 or a list 3,5,7-9. Every "
+                         "place needs a line. Place numbers are those of a first run without --explain, which "
+                         "prints them and writes no report")
     ap.add_argument("--note", nargs=2, action="append", default=[], metavar=("PLACE", "TEXT"),
-                    help="why the change at one place was made: the same as one line of --explain")
+                    help="the line of one place: the same as one line of --explain")
     ap.add_argument("--box", nargs=3, action="append", default=[], metavar=("LABEL", "BPAGE:x0,y0,x1,y1", "APAGE:x0,y0,x1,y1"),
                     help="box a known change by hand, in points from the top left; pages count from 1")
     ap.add_argument("--version", action="store_true")
@@ -1728,28 +1911,37 @@ def main(argv: list | None = None) -> int:
             res = compare(args.before, args.after, tmp, args.box)
             out = args.out or Path(tempfile.gettempdir()) / "visdiff" / (
                 time.strftime("%Y%m%d-%H%M%S") + f"-{Path(args.before).stem[:30]}-vs-{Path(args.after).stem[:30]}.pdf".replace(":", "_"))
+            moved = moved_parts(res) if res.places else {}
+            exps = explain(res, whys, moved)
+            sys.stdout.write(report(res, exps))    # first, so that the agent has the places before the report is made
+            sys.stdout.flush()
             unknown = sorted(set(whys) - {pl.number for pl in res.places})
             if unknown:
-                print(f"visdiff: warning: no place {', '.join(map(str, unknown))}; the explanation is not used",
+                print(f"visdiff: warning: no place {', '.join(map(str, unknown))}; the line is not used",
                       file=sys.stderr)
-            # A report must say why each change was made, and only its author can: --explain is required
-            # when a place has changed words or figures, and every such place needs a line. The list is
-            # printed first, because the place numbers come from this run.
-            exps = explain(res, whys)
-            changed = [n for n, e in exps.items() if e.verdict != "layout"]
-            gaps = [n for n in changed if not exps[n].why]
-            if changed and (not args.explain or gaps):
-                sys.stdout.write(report(res))
-                listed = ", ".join(map(str, gaps or changed))
-                if not args.explain:
-                    raise Fail(f"no report written: --explain FILE is required. Write one line 'PLACE: why' for each "
-                               f"place with changed words or figures ({listed}) and run again with --explain FILE.")
-                raise Fail(f"no report written: no explanation for place{'s' if len(gaps) != 1 else ''} {listed}. "
-                           "Add a line 'PLACE: why' for each to the --explain file.")
-            path = write(res, out, tmp, whys)
-        sys.stdout.write(report(res))
+            # Every place needs a line: a reason, or "unknown" when the agent that runs the tool does not
+            # know why the change was made. So no place can go into the report without notice.
+            gaps = [pl.number for pl in res.places if not exps[pl.number].why]
+            if res.places and (gaps or not (args.explain or args.note)):
+                listed = ", ".join(map(str, gaps))
+                if not (args.explain or args.note):
+                    raise Fail(f"no report written: --explain FILE is required. Write one line 'PLACE: reason' for each "
+                               f"place ({listed}), or 'PLACE: unknown' when the reason is not known, and run again "
+                               "with --explain FILE.")
+                raise Fail(f"no report written: no line for place{'s' if len(gaps) != 1 else ''} {listed}. "
+                           "Add 'PLACE: reason', or 'PLACE: unknown', for each to the --explain file.")
+            if args.explain:
+                saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(args.explain.stat().st_mtime))
+                source = f"{args.explain.name} (saved {saved})"
+            else:
+                source = "--note"
+            if res.places:
+                print("visdiff: writing the report", file=sys.stderr, flush=True)
+            path = write(res, out, tmp, whys, source, moved, exps)
         if path:
-            print(f"output: {path}")
+            n_unknown = sum(e.unknown for e in exps.values())
+            print(f"report: {path}")
+            print(f"reasons: {len(exps) - n_unknown} given, {n_unknown} unknown")
         if args.open and path:
             opener = _opener()
             if opener:

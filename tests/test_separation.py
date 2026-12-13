@@ -30,7 +30,7 @@ def test_the_tool_runs_from_a_copy_outside_the_repository(tmp_path):
                         "--explain", str(why)],
                        cwd=tmp_path, capture_output=True, text=True, env=dict(os.environ))
     assert r.returncode == 1, r.stderr
-    assert "{+NEW+}" in r.stdout
+    assert "\treplaced\tt013\tNEW" in r.stdout
 
 
 def test_the_tool_runs_with_the_path_of_a_process_that_an_editor_starts(tmp_path):
@@ -42,7 +42,7 @@ def test_the_tool_runs_with_the_path_of_a_process_that_an_editor_starts(tmp_path
                         "--explain", str(why)],
                        cwd=tmp_path, capture_output=True, text=True, env=env)
     assert r.returncode == 1, r.stderr
-    assert "{+NEW+}" in r.stdout
+    assert "\treplaced\tt013\tNEW" in r.stdout
 
 
 def test_the_command_wrapper_runs_the_module(tmp_path):

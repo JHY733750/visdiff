@@ -143,7 +143,7 @@ def test_the_report_of_an_a0_page_is_one_pdf_and_nothing_else(tmp_path):
     assert [f.name for f in (tmp_path / "out").iterdir()] == ["visdiff.pdf"]
     info = subprocess.run([v.need("pdfinfo"), str(tmp_path / "out" / "visdiff.pdf")], capture_output=True, text=True)
     assert info.returncode == 0
-    assert int(re.search(r"^Pages:\s+(\d+)", info.stdout, re.M).group(1)) >= 3   # summary, places, overview
+    assert int(re.search(r"^Pages:\s+(\d+)", info.stdout, re.M).group(1)) >= 2   # summary with an overview, places
 
 
 def test_rev_path_reads_a_committed_file_and_a_missing_path_is_status_2(tmp_path, monkeypatch, capsys):
@@ -161,7 +161,7 @@ def test_rev_path_reads_a_committed_file_and_a_missing_path_is_status_2(tmp_path
     monkeypatch.chdir(repo)
     assert v.main(["HEAD~1:a.pdf", "HEAD:a.pdf", "-o", str(tmp_path / "out")]
                   + explained(tmp_path, "HEAD~1:a.pdf", "HEAD:a.pdf")) == 1
-    assert "{+NEW+}" in capsys.readouterr().out
+    assert "\treplaced\tt013\tNEW" in capsys.readouterr().out
     assert v.main(["HEAD~1:missing.pdf", "HEAD:a.pdf", "-o", str(tmp_path / "out")]) == 2
     assert "missing.pdf" in capsys.readouterr().err
 
@@ -291,10 +291,10 @@ def test_the_why_from_the_author_goes_to_its_place(tmp_path):
     assert ex.why == "Renamed to match the new term."
 
 
-def test_explain_is_required_and_every_changed_place_needs_a_line(tmp_path, capsys):
-    """No report without the author's reasons. Fails if a run without --explain, or with a file that
-    misses a changed place, writes a report or does not end with status 2; or if the first run does
-    not print the places that the file needs."""
+def test_explain_is_required_and_every_place_needs_a_line(tmp_path, capsys):
+    """No report without a line for each place. Fails if a run without --explain, or with a file that
+    misses a place, writes a report or does not end with status 2; or if the first run does not
+    print the places that the file needs, one line each, with tabs between the fields."""
     after = list(TEXT)
     after[5] = after[5].replace("t031", "abc")
     after[18] = after[18].replace("t110", "xyz")
@@ -303,12 +303,13 @@ def test_explain_is_required_and_every_changed_place_needs_a_line(tmp_path, caps
     out = tmp_path / "out" / "r.pdf"
     assert v.main([str(a), str(b), "-o", str(out)]) == 2
     io = capsys.readouterr()
-    assert "{+abc+}" in io.out and "--explain FILE is required" in io.err and "(1, 2)" in io.err
+    assert "\nplace\tbefore page\tafter page\tchange\tbefore text\tafter text\n1\t1\t1\treplaced\tt031\tabc\n" in io.out
+    assert "--explain FILE is required" in io.err and "(1, 2)" in io.err and "PLACE: unknown" in io.err
     assert not out.exists()
     why = tmp_path / "why.txt"
     why.write_text("1: Renamed.\n")
     assert v.main([str(a), str(b), "-o", str(out), "--explain", str(why)]) == 2
-    assert "no explanation for place 2." in capsys.readouterr().err
+    assert "no line for place 2." in capsys.readouterr().err
     assert not out.exists()
     why.write_text("1: Renamed.\n2: Renamed too.\n")
     assert v.main([str(a), str(b), "-o", str(out), "--explain", str(why)]) == 1
@@ -328,12 +329,21 @@ def test_a_change_of_punctuation_only_is_called_that(tmp_path):
     assert ex.sentences == ["Spacing or punctuation only: “t031 t032” became “t031-t032”."]
 
 
-def test_a_replaced_image_gets_a_picture_of_what_differs(tmp_path):
-    def doc(rgb):
-        return [{"text": column(50, 60, TEXT[:10]), "images": [(100, 400, 100, 100, rgb)]}]
-    res = compare(tmp_path, *pair(tmp_path, doc((200, 0, 0)), doc((0, 0, 200))))
-    (ex,) = v.explain(res).values()
-    assert ex.verdict == "figure" and ex.zoom is not None
+def test_a_replaced_image_is_framed_where_it_differs(tmp_path):
+    """The frame goes round the area that differs, not round the whole image. Fails if the frame is
+    the box of the image (100 pt wide here), or misses the changed square."""
+    a, b = Image.new("RGB", (200, 200), (210, 210, 210)), Image.new("RGB", (200, 200), (210, 210, 210))
+    b.paste((200, 0, 0), (120, 40, 160, 80))       # a square in the top right quarter
+    a.save(tmp_path / "a.png")
+    b.save(tmp_path / "b.png")
+    box = (1, (100.0, 400.0, 200.0, 500.0))         # page 2, 100 x 100 pt: 2 px of the image per pt
+    c = v.Change("image", a_box=box, b_box=box, note="replaced", a_img=tmp_path / "a.png", b_img=tmp_path / "b.png")
+    doc = v.Doc("x", tmp_path / "x.pdf", "", "", 2)
+    res = v.Result(doc, doc, changes=[c], places=[v.Place([c])])
+    (frame,) = [r for r, style, _ in v.marks(res, "b")[1] if style == "image"]
+    x0, y0, x1, y1 = frame
+    assert x0 <= 160 and x1 >= 180 and y0 <= 420 and y1 >= 440      # the square: 160-180 x 420-440 pt
+    assert x1 - x0 < 40 and y1 - y0 < 40                            # not the whole image
 
 
 def test_the_pdf_writer_keeps_every_pixel_of_the_256_colour_page(tmp_path):
@@ -363,3 +373,60 @@ def test_the_pdf_writer_keeps_every_pixel_of_the_256_colour_page(tmp_path):
         # each page has fewer than 256 colours, so they all stay: mean error 0. The fast octree method
         # used 18 colours here and was off by 0.95 grey levels on average (measured 2026-11-25).
         assert sum(ImageChops.difference(q, im).convert("L").getdata()) / (im.width * im.height) < 0.1
+
+
+def test_moved_text_needs_a_line_too_and_unknown_is_a_line(tmp_path, capsys):
+    """Every place needs a line, also a place where the words only moved. "unknown" is a line, and
+    the report says so. Fails if a place of moved text can go into the report without a line, or if
+    "unknown" is refused or counted as a reason."""
+    para, table, rest = words(200, 18), words(400, 60), words(0, 30)
+    before = {"text": column(50, 60, para + table + rest)}
+    after = {"text": column(50, 60, table + [para[0] + " NEWWORD"] + para[1:] + rest)}
+    a, b = pair(tmp_path, [before], [after])
+    ex = v.explain(compare(tmp_path, a, b))
+    moved = next(n for n, e in ex.items() if e.verdict == "layout")
+    edit = next(n for n, e in ex.items() if e.verdict == "words")
+    assert ex[moved].change == "moved" and ex[moved].heading == "Same words, different position"
+    why, out = tmp_path / "why.txt", tmp_path / "r.pdf"
+    why.write_text(f"{edit}: A new word.\n")
+    assert v.main([str(a), str(b), "-o", str(out), "--explain", str(why)]) == 2
+    assert f"no line for place {moved}." in capsys.readouterr().err and not out.exists()
+    why.write_text(f"{edit}: A new word.\n{moved}: Unknown.\n")
+    assert v.main([str(a), str(b), "-o", str(out), "--explain", str(why)]) == 1
+    assert "reasons: 1 given, 1 unknown" in capsys.readouterr().out and out.exists()
+
+
+def test_the_list_is_printed_before_the_report_is_made(tmp_path, capsys, monkeypatch):
+    """The agent gets the places first. Fails if the list waits until the report is written."""
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "abc")
+    a, b = pair(tmp_path, [page(TEXT)], [page(after)])
+    why = tmp_path / "why.txt"
+    why.write_text("1: Renamed.\n")
+    seen = {}
+
+    def write(*args, **kw):
+        seen["out"] = capsys.readouterr().out
+        return None
+    monkeypatch.setattr(v, "write", write)
+    v.main([str(a), str(b), "-o", str(tmp_path / "r.pdf"), "--explain", str(why)])
+    assert "1\t1\t1\treplaced\tt031\tabc" in seen["out"]
+
+
+def test_the_heading_comes_from_the_tool_and_not_from_the_claim(tmp_path):
+    """Fails if the reason changes the heading, the change or the texts of the list."""
+    after = list(TEXT)
+    after[5] = after[5].replace("t031", "abc")
+    res = compare(tmp_path, *pair(tmp_path, [page(TEXT)], [page(after)]))
+    (plain,) = v.explain(res).values()
+    (claimed,) = v.explain(res, {1: "Sensor count corrected."}).values()
+    assert (plain.heading, plain.change, plain.before, plain.after) == \
+        (claimed.heading, claimed.change, claimed.before, claimed.after) == ("“t031” became “abc”", "replaced", "t031", "abc")
+
+
+def test_the_overviews_show_every_page_of_a_place_that_crosses_a_page(tmp_path):
+    """Fails if only the first page of each place gets an overview."""
+    box = (0.0, 0.0, 10.0, 10.0)
+    pl = v.Place([], regions={"a": [(0, box), (1, box)], "b": [(0, box), (1, box)]})
+    doc = v.Doc("x", tmp_path / "x.pdf", "", "", 2)
+    assert v.overview_pairs(v.Result(doc, doc, places=[pl])) == [(0, 0), (1, 1)]
