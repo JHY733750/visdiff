@@ -660,3 +660,69 @@ def test_a_short_table_with_its_caption_far_from_the_change_is_one_crop(tmp_path
     for side in "ab":
         assert {"25", "percent", "January"} <= _shown(res, pl, side)
         assert not pl.context.get(side)
+
+
+def _wide_table(note=None):
+    """A table alone on its page, with wide columns, the caption under it and maybe a note."""
+    cells = [("Position", "January", "February", "March")]
+    cells += [(f"Position {k + 1}", f"{100 + k:.1f}", f"{200 + k:.1f}", f"{300 + k:.1f}") for k in range(22)]
+    rows = [(x, 85 + (0 if r == 0 else 20 + (r - 1) * 14), 10, t)
+            for r, row in enumerate(cells) for x, t in zip((60, 240, 350, 460), row)]
+    rows.append((60, 85 + 20 + 22 * 14 + 10, 10, "Table 1: Motor temperature in degrees Celsius."))
+    if note:
+        rows.append((60, 85 + 20 + 22 * 14 + 28, 10, note))
+    return rows
+
+
+def test_a_table_alone_on_its_page_with_wide_columns_is_not_read_as_text_columns(tmp_path):
+    """The gaps between the columns of the table look like the gaps between columns of text. Fails
+    if they are taken for text columns: then the crop has only the column of the changed number."""
+    rows = _wide_table()
+    after = [(x, y, s, t.replace("212.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Position", "13", "112.0", "312.0"} <= _shown(res, pl, side)
+
+
+def test_a_note_with_numbers_under_the_caption_does_not_hide_the_caption(tmp_path):
+    """A note under the caption has two numbers ("25 runs at 50 percent"). Fails if it is taken for
+    a row of a next table, so that the caption is left out as the caption of that table."""
+    rows = [(50, 85, 10, "Position January February March")]
+    rows += [(50, 105 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(22)]
+    rows += [(50, 431, 10, "Table 1: Motor temperature in degrees Celsius."),
+             (50, 449, 10, "Note: Values are means of 25 runs at 50 percent load.")]
+    after = [(x, y, s, t.replace("212.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Motor", "Celsius."} <= _shown(res, pl, side)
+
+
+def test_a_caption_in_two_lines_counts_as_the_caption_and_not_as_a_heading_row(tmp_path):
+    """The caption takes two lines, and the headings take two more. Fails if the second caption
+    line is counted as a row of the table, so that the second heading row (the years) is left out."""
+    rows = [(50, 85, 10, "Table 1: Temperature measured at 25 and 50 percent load"),
+            (50, 99, 10, "during the repeated bench tests, in degrees Celsius."),
+            (50, 117, 10, "Position              Measurement year"),
+            (50, 131, 10, "                         2024 2025 2026")]
+    rows += [(50, 149 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(22)]
+    after = [(x, y, s, t.replace("212.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"bench", "Measurement", "2024", "2026"} <= _shown(res, pl, side)
+
+
+def test_a_caption_in_two_lines_under_the_table_is_shown_whole(tmp_path):
+    """The caption under the table takes two lines; the units are on the second. Fails if the crop
+    stops after the first line of the caption."""
+    rows = [(50, 85, 10, "Position January February March")]
+    rows += [(50, 105 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(22)]
+    rows += [(50, 431, 10, "Table 1: Motor temperature measured at 25 and 50 percent load"),
+             (50, 445, 10, "during the repeated bench tests, in degrees Celsius.")]
+    after = [(x, y, s, t.replace("212.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Motor", "bench", "Celsius."} <= _shown(res, pl, side)

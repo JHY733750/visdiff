@@ -308,11 +308,29 @@ def _cut(line: tuple, gutters: list) -> list:
             for ws in pieces]
 
 
+TEXT_WORDS = 4   # the usual line of a text column has at least this many words; a table cell has one or two
+
+
+def _text_gaps(lines: list, gutters: list) -> list:
+    """The gaps that are between columns of running text. On a page with only a table, the gaps
+    between the columns of the table look the same, but each table column has one or two words on
+    a line: such a gap is no column gap, and the rows of the table stay whole."""
+    words = [(round(b[1]), (b[0] + b[2]) / 2) for _, ws in lines for b, _ in ws]
+    edges = [float("-inf")] + [x for g in gutters for x in g] + [float("inf")]
+
+    def usual(x0, x1):
+        per: Counter = Counter(y for y, x in words if x0 < x < x1)
+        counts = sorted(per.values())
+        return counts[len(counts) // 2] if counts else 0
+    return [g for k, g in enumerate(gutters)
+            if usual(edges[2 * k], g[0]) >= TEXT_WORDS and usual(g[1], edges[2 * k + 3]) >= TEXT_WORDS]
+
+
 def _order(lines: list, h: float) -> list:
     """Groups of lines in reading order. A line across a column gap (a title, a full-width
     figure caption) closes a segment; inside a segment the columns are read left to right."""
     # the gaps come from the word boxes: a word never crosses a column gap, but a joined line does
-    gutters = _gutters([(box, None) for _, words in lines for box, _ in words], h)
+    gutters = _text_gaps(lines, _gutters([(box, None) for _, words in lines for box, _ in words], h))
     lines = [piece for ln in lines for piece in _cut(ln, gutters)]
     mids = [(a + b) / 2 for a, b in gutters]
     segments, cur = [], []
@@ -631,11 +649,19 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
     if table:
         texts = _row_texts(doc)
         numeric = {wd.row for wd in doc.words if wd.bucket is not None}
+        captions = set()                           # the rows of each caption: a caption line that does not
+        for k, (i, _) in enumerate(rows):          # end with a full stop or a colon goes on, up to 3 lines
+            if CAPTION.match(texts.get(i, "")):
+                for j, _ in rows[k:k + 3]:
+                    captions.add(j)
+                    if texts.get(j, "").rstrip().endswith((".", ":")):
+                        break
 
         def next_table(b: tuple) -> bool:
             """A caption under a table with table rows right under it introduces the next table."""
-            after = [r for r in rows if r[1][1] >= b[3]][:3]
-            return bool(after) and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h and any(j in numeric for j, _ in after)
+            after = [r for r in rows if r[1][1] >= b[3]][:3]   # two rows of numbers: one is a note ("25 runs
+            return (bool(after) and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h  # at 50 percent load")
+                    and sum(1 for j, _ in after if j in numeric) >= 2)
         for up in (True, False):
             edge = y0 if up else y1
             run = []                               # the rows of the table past the crop, nearest first
@@ -652,6 +678,12 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
                 edge = b[1] if up else b[3]
                 if caption:
                     break
+            if not up and run and CAPTION.match(texts.get(run[-1][0], "")):
+                k = next(n for n, r in enumerate(rows) if r[0] == run[-1][0])
+                for j, c in rows[k + 1:k + 3]:     # the other lines of a caption under the table
+                    if j not in captions:
+                        break
+                    run.append((j, c))
             near = [r for r in run if (y0 - r[1][1] if up else r[1][3] - y1) <= TABLE_REACH * h]
             left_out = run[len(near):]
             if not any(i in numeric and not CAPTION.match(texts.get(i, "")) for i, _ in left_out):
@@ -663,7 +695,7 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
             far = []
             body = 0                               # rows of the table taken, not counting the caption
             for i, b in reversed(left_out):        # from the far end of the table
-                if CAPTION.match(texts.get(i, "")):
+                if i in captions:
                     far.append(b)                  # the caption, also with numbers ("at 25 and 50 percent")
                     continue
                 # above: the first two rows of the table are taken whatever they hold (headings, also in
