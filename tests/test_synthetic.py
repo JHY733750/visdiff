@@ -800,3 +800,24 @@ def test_text_that_flows_beside_a_long_table_in_one_column_gives_only_the_real_c
     (13 places at commit e477730)."""
     res = compare(tmp_path, DATA / "column-table-before.pdf", DATA / "column-table-after.pdf")
     assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "212", "999")]
+
+
+def test_a_table_across_both_columns_keeps_its_rows_whole(tmp_path):
+    """The same pair as above. A table column is in the gap between the text columns. Fails if the
+    rows of the table are cut at that gap: then the crop has only the column of the changed number,
+    without the row label and the year headings."""
+    res = compare(tmp_path, DATA / "spanning-table-before.pdf", DATA / "spanning-table-after.pdf")
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Supply", "2024", "2025", "Temperature"} <= _shown(res, pl, side)   # the row of 212
+
+
+@pytest.mark.parametrize("name", ["numbered", "footnotes", "reference-end"])
+def test_text_that_flows_in_common_two_column_layouts_is_no_change(tmp_path, name):
+    """tests/data/NAME-*.pdf, made with reportlab in the sixth independent review: two columns of
+    text, the after text set 10 pt narrower, no word changed. "numbered": a numbered list with a short
+    last column. "footnotes": a footnote under the columns. "reference-end": a list of references that
+    ends near the bottom of the first column. Fails if the gap between the columns is found on one
+    side only (a short column), or if words at the same place on both pages are called moved."""
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a)[:40]) for c in res.changes] == []

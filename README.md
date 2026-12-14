@@ -195,13 +195,20 @@ Place numbers, borders and the before and after labels are dark grey.
    `%%EOF` at its end is a build that is still writing it.
 2. **Reading order.** On each page, a column gap is an interval of x where the words of the whole page
    cover little height. Numbers are left out of this, because the cells of a table across both columns
-   would cover the gap. A gap counts only when, on each side of it, 3 lines or more have 4 words or
-   more that are not numbers, as running text has. A table alone on its page has gaps between its
-   columns too, but its cells are numbers and short labels, so the rows of the table stay whole. The gaps come from word boxes, not line boxes: pdftotext joins the lines of two
+   would cover the gap. In a stretch of low cover, the gap ends where the cover rises above its lowest
+   value, so a short last column does not count as part of the gap. A gap counts only when 3 lines or
+   more before it have 4 words or more that are not numbers, and the lines of running text after it
+   start at its right end, the left edge of the next column (at least one, and at least half of them).
+   A table alone on its page has gaps between its columns too, but its cells are numbers and short
+   labels, so the rows of the table stay whole. pdftotext gives each cell of a wide table as a line of
+   its own; lines at one height join into one row when each has 3 words or fewer and each after the
+   first has a number. The gaps come from word boxes, not line boxes: pdftotext joins the lines of two
    columns into one line when their baselines agree, and such a line would hide the gap. A joined line
-   is cut where its space spans a column gap. A line across a gap (a title) closes a segment, and in each
-   segment the columns are read from left to right. All pages make one sequence, so text pushed into the
-   next column or onto the next page is no change.
+   is cut where its space spans a column gap. A line across a gap (a title, a table row) closes a
+   segment, and in each segment the columns are read from left to right. All pages make one sequence, so text pushed into the
+   next column or onto the next page is no change. A move whose words all have the same text, page and
+   place on both pages is not reported: only the reading order changed (a footnote beside text that
+   flows into the next column).
 3. Hyphenated words at a line end are joined. In a row of several numbers (a table row), a number
    carries its rough place, so that of three equal cells the one that went is marked. In running text,
    this would make each reflow a change, so it applies only to table rows.
@@ -266,10 +273,12 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   the caption of the next table (also after a wider gap), a short table whose caption is far from
   the change, a table alone on its page with wide columns, a note with numbers under the caption, and
   captions in two lines above and under the table, also set apart from the headings.
-- `tests/data/` has two pairs made with reportlab in an independent review: two columns of text with
-  a long table in one column, and with a table across both columns. The after text is set 7 pt
-  narrower, and one table value changed. The tests check that only that value is reported. They fail
-  on the earlier column rules (13 and 35 places).
+- `tests/data/` has pairs made with reportlab in independent reviews. Two columns of text with a long
+  table in one column, and with a table across both columns: the after text is set 7 pt narrower, and
+  one table value changed. The tests check that only that value is reported, and that the crop of the
+  table across both columns has its row label and headings. Three more pairs have no changed word: a
+  numbered list with a short last column, a footnote, and references that end near the bottom of the
+  first column. The tests check that nothing is reported.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is
