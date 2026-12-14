@@ -821,3 +821,63 @@ def test_text_that_flows_in_common_two_column_layouts_is_no_change(tmp_path, nam
     side only (a short column), or if words at the same place on both pages are called moved."""
     res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
     assert [(c.kind, v.text(res.a, c.a)[:40]) for c in res.changes] == []
+
+
+def test_a_table_row_with_a_long_label_across_both_columns_keeps_its_label(tmp_path):
+    """tests/data/long-table-labels-reflow-edit-*.pdf (seventh independent review): a table across both
+    columns with labels of four words ("Central motor mounting plate"); the text is set narrower and
+    212 became 999. Fails if the label is cut off the row, so the crop has only numbers."""
+    res = compare(tmp_path, DATA / "long-table-labels-reflow-edit-before.pdf", DATA / "long-table-labels-reflow-edit-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "212", "999")]
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Central", "plate", "Baseline", "Revised", "Temperature"} <= _shown(res, pl, side)
+
+
+def test_a_filled_missing_value_does_not_mark_the_unchanged_cell_beside_it(tmp_path):
+    """tests/data/missing-table-value-edit-*.pdf: "Not measured" became "212" in a table row; the
+    112 beside it did not change. Fails if the row counts as a table row on one side only, so that
+    112 carries its column place on that side only and looks changed."""
+    res = compare(tmp_path, DATA / "missing-table-value-edit-before.pdf", DATA / "missing-table-value-edit-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "Not measured", "212")]
+
+
+@pytest.mark.parametrize("name, changes", [("categorical-table-reflow-unchanged", []),
+                                           ("categorical-table-reflow-edit", [("replaced", "Accepted", "Rejected")])])
+def test_a_table_of_words_across_both_columns_keeps_the_reading_order(tmp_path, name, changes):
+    """tests/data/categorical-table-*.pdf: a table of words ("Checked", "Accepted") across both
+    columns of text, and the text set 7 pt narrower. Fails if the words of the table make the gap
+    between the text columns disappear on one side: then the text is read in another order."""
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == changes
+
+
+def test_a_filled_missing_value_shows_the_headings_on_both_sides(tmp_path):
+    """The same pair: the changed cell has no number on the before side ("Not measured"). Fails if
+    only the side with a number counts as a table, so the before crop has no caption or headings."""
+    res = compare(tmp_path, DATA / "missing-table-value-edit-before.pdf", DATA / "missing-table-value-edit-after.pdf")
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Temperature", "Baseline", "Revised", "Supply"} <= _shown(res, pl, side)
+
+
+def test_a_table_of_words_shows_its_caption_and_headings(tmp_path):
+    """tests/data/categorical-table-reflow-edit-*.pdf: "Accepted" became "Rejected" in a table of
+    words. Fails if only rows with numbers count as table rows: then the crop has no headings, and the
+    reader cannot tell what was accepted."""
+    res = compare(tmp_path, DATA / "categorical-table-reflow-edit-before.pdf", DATA / "categorical-table-reflow-edit-after.pdf")
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Table", "Supply"} <= _shown(res, pl, side)
+
+
+def test_a_removed_table_row_shows_the_headings_on_both_sides(tmp_path):
+    """A row of a long table is removed. The after side has no word of the change. Fails if each side
+    decides alone whether the place is in a table: then the after crop has no caption or headings."""
+    rows = _table(n=22)
+    after = [r for r in rows if not r[3].startswith("Position12 ")]
+    after = [(x, y - 14 if y > rows[2 + 11][1] else y, s, t) for x, y, s, t in after]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Temperature", "January"} <= _shown(res, pl, side)

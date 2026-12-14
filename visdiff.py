@@ -49,8 +49,6 @@ VERSION = "0.3"
 # Lengths are fractions of the median word height on the page, so that one rule fits a large-format
 # page (words 33 pt high) and an A4 page of body text (11 pt).
 LINE_TOL = 0.5        # boxes whose tops differ by less than this are on one row (a subscript too)
-GAP_COLUMN = 1.0      # a column gap is at least this wide...
-GUTTER = 0.2          # ...and the lines cover less than this fraction of the usual height there
 NUMBER_BUCKET = 0.5   # horizontal bucket of a number on a row with several numbers (a table row)
 PLACE_GAP = 3.0       # changes nearer than this are one place
 CONTEXT = 1.2         # a crop shows this much above and below its words
@@ -129,6 +127,7 @@ class Doc:
     labels: dict = field(default_factory=dict)     # page index -> printed page number
     heights: dict = field(default_factory=dict)    # page index -> median word height
     images: list = field(default_factory=list)     # (page, box, hash, file)
+    table_rows: set = field(default_factory=set)   # row indices of rows that are table rows
 
     def label(self, p: int) -> str:
         lab = self.labels.get(p)
@@ -263,148 +262,114 @@ def extract(doc: Doc) -> list:
     return [[ln for ln in page if ln[1]] for page in pages]
 
 
-def _gutters(lines: list, h: float) -> list:
-    """The column gaps of a page: x intervals at least GAP_COLUMN wide where the lines of the
-    whole page cover little height (less than GUTTER of the usual cover). A local test is not
-    enough: on a large page the right part of a header and the section headings of both columns
-    leave gaps that are not columns, and they move when the text moves."""
-    x_lo = int(min(ln[0][0] for ln in lines))
-    n = int(max(ln[0][2] for ln in lines)) + 1 - x_lo
-    step = [0.0] * (n + 1)
-    for box, _ in lines:
-        step[int(box[0]) - x_lo] += box[3] - box[1]
-        step[int(box[2]) - x_lo] -= box[3] - box[1]
-    cover, c = [], 0.0
-    for s in step[:n]:
-        c += s
-        cover.append(c)
-    usual = sorted(cover)[int(0.9 * (n - 1))]
-    runs, start = [], None                         # the stretches of low cover
-    for x, c in enumerate(cover + [float("inf")]):
-        if c <= GUTTER * usual:
-            start = x if start is None else start
-        elif start is not None:
-            runs.append((start, x))
-            start = None
-    out = []
-    for r0, r1 in runs:
-        # the gap is where the cover is lowest (a title across it can add a line). A short column
-        # also has low cover, and it must not count as part of the gap, or the gap runs on to the
-        # edge of the page and is lost on the side where that column is shortest.
-        # From left to right: the gap ends where the cover rises above its lowest value so far.
-        low = float("inf")
-        for x in range(r0, r1 + 1):
-            c = cover[x] if x < r1 else float("inf")
-            if c <= low + 0.5 * h:
-                low = min(low, c)
-                continue
-            start = x
-            while start > r0 and cover[start - 1] <= low + 0.5 * h:
-                start -= 1
-            if x - start >= GAP_COLUMN * h and start > 0 and x < n:   # text on both sides
-                out.append((start + x_lo, x + x_lo))
-            low = c
-    return out
-
-
-def _cut(line: tuple, gutters: list) -> list:
-    """A line in pieces, cut where the space between two neighbouring words spans a whole column gap.
-    pdftotext joins the lines of two columns into one line when their baselines agree. A title has
-    no space that wide, so it stays one line and still crosses the gap."""
-    words = sorted(line[1], key=lambda w: w[0][0])
-    pieces, cur = [], [words[0]]
-    for w in words[1:]:
-        if any(cur[-1][0][2] < g0 + 1 and w[0][0] > g1 - 1 for g0, g1 in gutters):   # gaps are in whole points
-            pieces.append(cur)
-            cur = []
-        cur.append(w)
-    pieces.append(cur)
-    if len(pieces) == 1:
-        return [line]
-    return [((min(b[0] for b, _ in ws), min(b[1] for b, _ in ws), max(b[2] for b, _ in ws), max(b[3] for b, _ in ws)), ws)
-            for ws in pieces]
-
-
+CELL_GAP = 1.5   # a gap this many word heights wide inside a row separates two table cells
 TEXT_WORDS = 4   # a line of running text has at least this many words; a table cell has one or two
 TEXT_LINES = 3   # and a column of text has at least this many such lines
+BAND_GAP = 0.8   # an empty strip at least this many word heights high separates two bands of a page
+COLUMN_SEP = 0.6 # an empty strip at least this many word heights wide can be the gap between two columns
 
 
-def _text_gaps(lines: list, gutters: list) -> list:
-    """The gaps that are between columns of running text. Before the gap (all of the page on that
-    side), TEXT_LINES lines or more have TEXT_WORDS words or more that are not numbers. After the
-    gap, the next column may be short (the end of a text), but its lines of running text start at
-    its left edge, the end of the gap: at least one, and at least half of them. On a page with only
-    a table, the cells are numbers and short labels, so its gaps are no column gaps and its rows
-    stay whole. A chance gap between words inside a short column has lines that start anywhere."""
-    words = [(round(b[1]), (b[0] + b[2]) / 2, b[0]) for _, ws in lines for b, t in ws if not NUMBER.match(t)]
+def _column_gap(words: list, h: float):
+    """The gap between two columns of running text in a region, or None. A gap is an x interval
+    at least COLUMN_SEP word heights wide where no word of the region is (LaTeX sets 10 pt between
+    columns, about one word height; a space between words lines up over many lines only by chance).
+    It counts only when TEXT_LINES lines or more before it, and one line or more after it (the next
+    column can be short, at the end of a text), have TEXT_WORDS words or more that are not numbers.
+    The columns of a table have gaps too, but its cells are numbers and short words, so the rows of a
+    table stay whole. The widest such gap is taken."""
+    spans = sorted((b[0], b[2]) for b, _ in words)
+    gaps, right = [], spans[0][1]
+    for x0, x1 in spans[1:]:
+        if x0 - right >= COLUMN_SEP * h:
+            gaps.append((right, x0))
+        right = max(right, x1)
+    text = [(round(b[1]), (b[0] + b[2]) / 2) for b, t in words if not NUMBER.match(t)]
 
-    def text_lines(x0, x1) -> list:
-        """The left end of each line that has TEXT_WORDS words or more between x0 and x1."""
-        per: dict = {}
-        for y, x, left in words:
-            if x0 < x < x1:
-                per.setdefault(y, []).append(left)
-        return [min(lefts) for lefts in per.values() if len(lefts) >= TEXT_WORDS]
-    out = []
-    for g0, g1 in gutters:
-        after = text_lines(g1, float("inf"))
-        at_edge = sum(1 for left in after if abs(left - g1) <= 2)
-        if len(text_lines(float("-inf"), g0)) >= TEXT_LINES and at_edge >= 1 and 2 * at_edge >= len(after):
-            out.append((g0, g1))
+    def text_lines(x0, x1) -> int:
+        """The number of lines that have TEXT_WORDS words or more between x0 and x1."""
+        per: Counter = Counter(y for y, x in text if x0 < x < x1)
+        return sum(1 for n in per.values() if n >= TEXT_WORDS)
+    best = None
+    for g0, g1 in gaps:
+        if (text_lines(float("-inf"), g0) >= TEXT_LINES and text_lines(g1, float("inf")) >= 1
+                and (best is None or g1 - g0 > best[1] - best[0])):
+            best = (g0, g1)
+    return best
+
+
+def _bands(words: list, h: float) -> list:
+    """The words of a region in bands from top to bottom, split at empty strips across the whole
+    region at least BAND_GAP word heights high: a title, a table across both columns, a footnote."""
+    out, bottom = [], None
+    for w in sorted(words, key=lambda w: w[0][1]):
+        if out and w[0][1] - bottom < BAND_GAP * h:
+            out[-1].append(w)
+            bottom = max(bottom, w[0][3])
+        else:
+            out.append([w])
+            bottom = w[0][3]
     return out
 
 
-def _table_rows(lines: list, h: float) -> list:
-    """The cells of a table row as one line. pdftotext gives each cell of a wide table as a line of
-    its own, and a cell in the gap between two columns of text would go to the other column. Lines
-    at one height join when each has 3 words or fewer and each after the first (the row label) has a
-    number: a row of a table. Lines of running text are longer, and the end of a paragraph has no
-    number, so two columns of text never join. A joined row crosses the column gap and is read as one
-    line, like a title."""
-    out, group = [], []
-    for ln in sorted(lines, key=lambda ln: (ln[0][1], ln[0][0])) + [None]:
-        if ln is not None and group and abs(ln[0][1] - group[0][0][1]) < LINE_TOL * h:
-            group.append(ln)
-            continue
-        group.sort(key=lambda ln: ln[0][0])
-        if (len(group) > 1 and all(len(ws) <= 3 for _, ws in group)   # after the row label, every cell
-                and all(any(NUMBER.match(t) for _, t in ws) for _, ws in group[1:])):   # has a number
-            ws = [w for _, g in group for w in g]
-            out.append(((min(b[0] for b, _ in group), min(b[1] for b, _ in group),
-                         max(b[2] for b, _ in group), max(b[3] for b, _ in group)), ws))
+def _cuts(words: list, h: float, depth: int = 0) -> list:
+    """The words of a region in reading order, as groups: a recursive cut of the page. A region is
+    split at the gap between two columns of running text, and the columns are read from left to
+    right. A region without such a gap is split into bands, read from top to bottom. Bands next to
+    each other that have the same column gap are one region again, so that an empty strip that
+    happens to cross both columns does not change the order; so is a band that lies in one of the
+    columns (the rest of the long column beside a short one). Each part is cut again."""
+    if len(words) < 2 or depth > 40:
+        return [words]
+    gap = _column_gap(words, h)
+    if gap:
+        mid = (gap[0] + gap[1]) / 2
+        return (_cuts([w for w in words if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1)
+                + _cuts([w for w in words if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1))
+    bands = _bands(words, h)
+    if len(bands) == 1:
+        return [words]
+    def clear(ws, g):                              # no word of ws crosses the middle of the gap g
+        mid = (g[0] + g[1]) / 2                    # (the lines of one band can end before the others)
+        return all(not b[0] < mid < b[2] for b, _ in ws)
+    groups: list = []                              # [words, column gap]
+    for band in bands:
+        g = _column_gap(band, h)
+        last = groups[-1][1] if groups else None
+        if g and last and g[0] < last[1] and last[0] < g[1]:
+            groups[-1] = [groups[-1][0] + band, (max(g[0], last[0]), min(g[1], last[1]))]
+        elif last and not g and clear(band, last):
+            groups[-1][0] += band                  # a band in one of the columns, below a short one
+        elif g and groups and not last and clear(groups[-1][0], g):
+            groups[-1] = [groups[-1][0] + band, g]
         else:
-            out += group
-        group = [ln] if ln is not None else []
+            groups.append([band, g])
+    out = []
+    for ws, g in groups:
+        if g and len(groups) == 1:                 # all bands share one gap: split there
+            mid = (g[0] + g[1]) / 2
+            out += _cuts([w for w in ws if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1)
+            out += _cuts([w for w in ws if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1)
+        else:
+            out += _cuts(ws, h, depth + 1) if len(groups) > 1 else [ws]
     return out
 
 
 def _order(lines: list, h: float) -> list:
-    """Groups of lines in reading order. A line across a column gap (a title, a full-width
-    figure caption) closes a segment; inside a segment the columns are read left to right."""
-    # the gaps come from the word boxes: a word never crosses a column gap, but a joined line does
-    # numbers are left out: the cells of a table across both columns would cover the gap between them
-    boxes = [(box, None) for _, words in lines for box, t in words if not NUMBER.match(t)]
-    gutters = _text_gaps(lines, _gutters(boxes or [(box, None) for _, words in lines for box, _ in words], h))
-    lines = _table_rows([piece for ln in lines for piece in _cut(ln, gutters)], h)
-    mids = [(a + b) / 2 for a, b in gutters]
-    segments, cur = [], []
-    for ln in sorted(lines, key=lambda ln: (ln[0][1], ln[0][0])):
-        if any(ln[0][0] < m < ln[0][2] for m in mids):
-            if cur:
-                segments.append(cur)
-            segments.append([ln])
-            cur = []
-        else:
-            cur.append(ln)
-    if cur:
-        segments.append(cur)
-    groups = []
-    for seg in segments:
-        for k in range(len(mids) + 1):
-            col = [ln for ln in seg if sum(1 for m in mids if (ln[0][0] + ln[0][2]) / 2 > m) == k]
-            if col:
-                groups.append(col)
-    return groups
+    """Groups of lines in reading order. pdftotext joins the lines of two columns into one line when
+    their baselines agree, and it gives each cell of a wide table as a line of its own, so the page
+    is cut at the level of words, and the words of each group are made into lines again."""
+    out = []
+    for group in _cuts([w for _, ws in lines for w in ws], h):
+        rows: list = []
+        for b, t in sorted(group, key=lambda w: (w[0][1], w[0][0])):
+            if rows and abs(b[1] - rows[-1][0][1]) < LINE_TOL * h:
+                r = rows[-1]
+                r[0] = (min(r[0][0], b[0]), min(r[0][1], b[1]), max(r[0][2], b[2]), max(r[0][3], b[3]))
+                r[1].append((b, t))
+            else:
+                rows.append([b, [(b, t)]])
+        out.append([(tuple(box), sorted(ws, key=lambda w: w[0][0])) for box, ws in rows])
+    return out
 
 
 def _key(words: list) -> str:
@@ -471,16 +436,23 @@ def read(doc: Doc, counts: Counter) -> None:
                     leaf_rows.append([box, list(words)])
             rows += leaf_rows
         W, H = doc.sizes[p]
-        for box, words in rows:
+        nums = [sum(1 for _, t in words if NUMBER.match(t)) for _, words in rows]
+        for k, (box, words) in enumerate(rows):
             m = PAGE_NUMBER.match("".join(t for _, t in words)) if len(words) <= 3 else None
             if m and (box[1] > H * (1 - PAGE_BAND) or box[3] < H * PAGE_BAND):
                 doc.labels[p] = m.group(1)
                 counts["page numbers"] += 1
                 continue
             # a number keeps its place only in a row of several numbers (a table row): there it
-            # tells which of three equal cells went; in running text it would make reflow a change
-            table = sum(1 for _, t in words if NUMBER.match(t)) >= 2
+            # tells which of three equal cells went; in running text it would make reflow a change.
+            # A row with one number between rows of several is a table row too: a cell that says
+            # "Not measured" must not take the place away from the number beside it.
+            table = nums[k] >= 2 or (nums[k] == 1 and any(0 <= j < len(nums) and nums[j] >= 2 for j in (k - 1, k + 1)))
             doc.rows.append((p, box))
+            xs = sorted(b for b, _ in words)
+            cells = sum(1 for a, b in zip(xs, xs[1:]) if b[0] - a[2] >= CELL_GAP * h)
+            if table or cells >= 2:                # numbers, or words in cells: "Supply  Checked  Accepted"
+                doc.table_rows.add(len(doc.rows) - 1)
             for wbox, t in sorted(words, key=lambda w: w[0][0]):
                 b = round(wbox[0] / (NUMBER_BUCKET * h)) if table and NUMBER.match(t) else None
                 doc.words.append(Word(p, wbox, t, len(doc.rows) - 1, b))
@@ -790,6 +762,9 @@ def group(A: Doc, B: Doc, changes: list) -> list:
             places.append(Place([c]))
     for n, pl in enumerate(places, 1):
         pl.number = n
+        # a table on one side is a table on both: "Not measured" has no number, the 212 after it has
+        table = any(d.words[w].row in d.table_rows for c in pl.changes for d, us in ((A, c.a), (B, c.b))
+                    for u in us for w in d.units[u].words)
         for side, doc in (("a", A), ("b", B)):
             per: dict = {}
             for c in pl.changes:
@@ -797,8 +772,6 @@ def group(A: Doc, B: Doc, changes: list) -> list:
                     q = per.get(p, (x0, y0, x1, y1))
                     per[p] = (min(q[0], x0), min(q[1], y0), max(q[2], x1), max(q[3], y1))
             regions = []
-            table = any(doc.words[w].bucket is not None for c in pl.changes
-                        for u in (c.a if side == "a" else c.b) for w in doc.units[u].words)
             for p, (x0, y0, x1, y1) in sorted(per.items()):
                 W, H = doc.sizes[p]
                 m = CONTEXT * doc.h(p)
