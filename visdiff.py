@@ -308,29 +308,32 @@ def _cut(line: tuple, gutters: list) -> list:
             for ws in pieces]
 
 
-TEXT_WORDS = 4   # the usual line of a text column has at least this many words; a table cell has one or two
+TEXT_WORDS = 4   # a line of running text has at least this many words; a table cell has one or two
+TEXT_LINES = 3   # and a column of text has at least this many such lines
 
 
 def _text_gaps(lines: list, gutters: list) -> list:
-    """The gaps that are between columns of running text. On a page with only a table, the gaps
-    between the columns of the table look the same, but each table column has one or two words on
-    a line: such a gap is no column gap, and the rows of the table stay whole."""
-    words = [(round(b[1]), (b[0] + b[2]) / 2) for _, ws in lines for b, _ in ws]
-    edges = [float("-inf")] + [x for g in gutters for x in g] + [float("inf")]
+    """The gaps that are between columns of running text: on each side of the gap, TEXT_LINES lines
+    or more have TEXT_WORDS words or more that are not numbers. On a page with only a table, the gaps
+    between the columns of the table look the same, but its cells are numbers and short labels: such
+    a gap is no column gap, and the rows of the table stay whole. Each side is all of the page on
+    that side, so a gap inside a table in one column does not hide the gap between the columns."""
+    words = [(round(b[1]), (b[0] + b[2]) / 2) for _, ws in lines for b, t in ws if not NUMBER.match(t)]
 
-    def usual(x0, x1):
+    def text_lines(x0, x1):
         per: Counter = Counter(y for y, x in words if x0 < x < x1)
-        counts = sorted(per.values())
-        return counts[len(counts) // 2] if counts else 0
-    return [g for k, g in enumerate(gutters)
-            if usual(edges[2 * k], g[0]) >= TEXT_WORDS and usual(g[1], edges[2 * k + 3]) >= TEXT_WORDS]
+        return sum(1 for n in per.values() if n >= TEXT_WORDS)
+    return [g for g in gutters
+            if text_lines(float("-inf"), g[0]) >= TEXT_LINES and text_lines(g[1], float("inf")) >= TEXT_LINES]
 
 
 def _order(lines: list, h: float) -> list:
     """Groups of lines in reading order. A line across a column gap (a title, a full-width
     figure caption) closes a segment; inside a segment the columns are read left to right."""
     # the gaps come from the word boxes: a word never crosses a column gap, but a joined line does
-    gutters = _text_gaps(lines, _gutters([(box, None) for _, words in lines for box, _ in words], h))
+    # numbers are left out: the cells of a table across both columns would cover the gap between them
+    boxes = [(box, None) for _, words in lines for box, t in words if not NUMBER.match(t)]
+    gutters = _text_gaps(lines, _gutters(boxes or [(box, None) for _, words in lines for box, _ in words], h))
     lines = [piece for ln in lines for piece in _cut(ln, gutters)]
     mids = [(a + b) / 2 for a, b in gutters]
     segments, cur = [], []
@@ -665,19 +668,23 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
         for up in (True, False):
             edge = y0 if up else y1
             run = []                               # the rows of the table past the crop, nearest first
+            in_caption = False                     # going up through the lines of a caption to its first
             for i, b in (reversed([r for r in rows if r[1][3] <= y0]) if up else [r for r in rows if r[1][1] >= y1]):
                 gap = edge - b[3] if up else b[1] - edge
-                caption = bool(CAPTION.match(texts.get(i, "")))
-                if caption and not up and next_table(b):
+                caption = i in captions            # any line of a caption
+                first = bool(CAPTION.match(texts.get(i, "")))
+                if in_caption:
+                    if not caption or gap > TABLE_GAP * h:
+                        break
+                elif caption and not up and next_table(b):
                     break                          # table rows follow: the caption of the next table
-                if gap > TABLE_GAP * h:            # a caption is often set a little apart
-                    if caption and gap <= 3 * TABLE_GAP * h:
-                        run.append((i, b))
-                    break
+                elif gap > TABLE_GAP * h and not (caption and gap <= 3 * TABLE_GAP * h):
+                    break                          # a caption is often set a little apart; other rows are not
                 run.append((i, b))
                 edge = b[1] if up else b[3]
-                if caption:
+                if caption and (first or not up):
                     break
+                in_caption = caption
             if not up and run and CAPTION.match(texts.get(run[-1][0], "")):
                 k = next(n for n, r in enumerate(rows) if r[0] == run[-1][0])
                 for j, c in rows[k + 1:k + 3]:     # the other lines of a caption under the table

@@ -194,9 +194,10 @@ Place numbers, borders and the before and after labels are dark grey.
 1. `pdftotext -bbox-layout` gives each word with its box. `pdfinfo` checks each file. A file without
    `%%EOF` at its end is a build that is still writing it.
 2. **Reading order.** On each page, a column gap is an interval of x where the words of the whole page
-   cover little height, and the lines on both sides have 4 words or more, as running text has. A table
-   alone on its page has such gaps between its columns too, but a table cell has one or two words, so
-   the rows of the table stay whole. The gaps come from word boxes, not line boxes: pdftotext joins the lines of two
+   cover little height. Numbers are left out of this, because the cells of a table across both columns
+   would cover the gap. A gap counts only when, on each side of it, 3 lines or more have 4 words or
+   more that are not numbers, as running text has. A table alone on its page has gaps between its
+   columns too, but its cells are numbers and short labels, so the rows of the table stay whole. The gaps come from word boxes, not line boxes: pdftotext joins the lines of two
    columns into one line when their baselines agree, and such a line would hide the gap. A joined line
    is cut where its space spans a column gap. A line across a gap (a title) closes a segment, and in each
    segment the columns are read from left to right. All pages make one sequence, so text pushed into the
@@ -224,6 +225,7 @@ Place numbers, borders and the before and after labels are dark grey.
    that has 2 rows with several numbers among the 3 rows right under it is the caption of the next
    table, and it is left out (one such row can be a note, such as "means of 25 runs at 50 percent").
    A caption line that does not end with a full stop or a colon goes on in the next line, up to 3 lines.
+   All lines of a caption are taken together, also when the caption is set a little apart.
    `pdftoppm` renders only the changed pages, at a resolution where words are about 30 px high. Pillow
    draws the marks.
 8. **Words that only moved.** A paragraph that the text flow moves past a table comes out as a removed
@@ -263,7 +265,11 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   its own lines, the 10 pt minimum, headings that are numbers or in two rows, a caption with numbers,
   the caption of the next table (also after a wider gap), a short table whose caption is far from
   the change, a table alone on its page with wide columns, a note with numbers under the caption, and
-  captions in two lines above and under the table.
+  captions in two lines above and under the table, also set apart from the headings.
+- `tests/data/` has two pairs made with reportlab in an independent review: two columns of text with
+  a long table in one column, and with a table across both columns. The after text is set 7 pt
+  narrower, and one table value changed. The tests check that only that value is reported. They fail
+  on the earlier column rules (13 and 35 places).
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is

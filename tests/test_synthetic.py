@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
+from pathlib import Path
 
 import pytest
 from PIL import Image, ImageChops
@@ -726,3 +727,76 @@ def test_a_caption_in_two_lines_under_the_table_is_shown_whole(tmp_path):
     (pl,) = res.places
     for side in "ab":
         assert {"Motor", "bench", "Celsius."} <= _shown(res, pl, side)
+
+
+def _column_page(width, edit=False):
+    """Two columns of running text, set to width pt. The left column has a long table under its
+    text. The words have different lengths and fill each line, as in a real page; a smaller width
+    makes the text flow onto more lines."""
+    def prose(x, top, n0, n):
+        ws = [f"w{k:03d}" + "e" * (k * 7 % 6) for k in range(n0, n0 + n)]
+        lines, cur = [], []
+        for w in ws:                               # Helvetica 10 pt: about 5.6 pt for each character
+            if cur and 5.6 * len(" ".join(cur + [w])) > width:
+                lines.append(" ".join(cur))
+                cur = []
+            cur.append(w)
+        lines.append(" ".join(cur))
+        return [(x, top + 14 * k, 10, t) for k, t in enumerate(lines)]
+    left = prose(50, 105, 0, 56)
+    y = left[-1][1] + 34
+    table = [(50, y, 10, "Table 1: Temperature in degrees Celsius."), (50, y + 22, 10, "Location"),
+             (163, y + 22, 10, "2024"), (247, y + 22, 10, "2025")]
+    for k in range(24):
+        table += [(50, y + 44 + 14 * k, 10, f"Part{k:02d}"), (163, y + 44 + 14 * k, 10, str(100 + k)),
+                  (247, y + 44 + 14 * k, 10, str(999 if edit and k == 12 else 200 + k))]
+    return [{"text": left + table + prose(310, 105, 100, 300)}]
+
+
+def test_text_that_flows_onto_more_lines_beside_a_long_table_is_no_change(tmp_path):
+    """Both columns are set narrower, so the text takes more lines, and one table value changes.
+    The table has many short lines. Fails if they make the gap between the columns of text look like
+    a gap inside a table: then the two columns are read as one, and the flow makes many changes."""
+    res = compare(tmp_path, *pair(tmp_path, _column_page(235), _column_page(228)))
+    assert res.changes == []
+    res = compare(tmp_path, *pair(tmp_path, _column_page(235), _column_page(228, edit=True)))
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "212", "999")]
+
+
+def test_a_caption_in_two_lines_set_apart_from_the_headings_is_kept(tmp_path):
+    """The caption takes two lines, and a paragraph gap separates it from the headings. Fails if the
+    wider gap is allowed only for the first line of a caption, so that the caption is left out."""
+    rows = [(50, 85, 10, "Table 1: Temperature measured at 25 and 50 percent load"),
+            (50, 99, 10, "during the repeated bench tests, in degrees Celsius."),
+            (50, 127, 10, "Position              Measurement year"),
+            (50, 141, 10, "                         2024 2025 2026")]
+    rows += [(50, 159 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(22)]
+    after = [(x, y, s, t.replace("212.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Temperature", "percent", "bench", "Celsius.", "2024"} <= _shown(res, pl, side)
+
+
+DATA = Path(__file__).resolve().parent / "data"
+
+
+def test_text_that_flows_around_a_table_across_both_columns_gives_only_the_real_change(tmp_path):
+    """tests/data/spanning-table-*.pdf: two columns of text, a table across both columns in the
+    middle of the page, and more text under it. The after text is set 7 pt narrower, and one table
+    value changed (212 became 999). The pair was made with reportlab in the fifth independent review.
+    A table column is in the gap between the text columns, so its numbers cover the gap on one side
+    only. Fails if numbers count for the column gaps: then the two sides are read in different orders
+    and the flow makes many changes (35 at commit 91c2f19)."""
+    res = compare(tmp_path, DATA / "spanning-table-before.pdf", DATA / "spanning-table-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "212", "999")]
+
+
+def test_text_that_flows_beside_a_long_table_in_one_column_gives_only_the_real_change(tmp_path):
+    """tests/data/column-table-*.pdf: two columns of text; the left one has a long table under its
+    text. The after text is set 7 pt narrower, and one table value changed (212 became 999). The pair
+    was made with reportlab in the fifth independent review. Fails if each side of a gap is measured
+    only up to the next gap: a gap inside the table then hides the gap between the text columns
+    (13 places at commit e477730)."""
+    res = compare(tmp_path, DATA / "column-table-before.pdf", DATA / "column-table-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "212", "999")]
