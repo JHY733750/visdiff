@@ -631,37 +631,47 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
     if table:
         texts = _row_texts(doc)
         numeric = {wd.row for wd in doc.words if wd.bucket is not None}
+
+        def next_table(b: tuple) -> bool:
+            """A caption under a table with table rows right under it introduces the next table."""
+            after = [r for r in rows if r[1][1] >= b[3]][:3]
+            return bool(after) and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h and any(j in numeric for j, _ in after)
         for up in (True, False):
             edge = y0 if up else y1
             run = []                               # the rows of the table past the crop, nearest first
             for i, b in (reversed([r for r in rows if r[1][3] <= y0]) if up else [r for r in rows if r[1][1] >= y1]):
                 gap = edge - b[3] if up else b[1] - edge
+                caption = bool(CAPTION.match(texts.get(i, "")))
+                if caption and not up and next_table(b):
+                    break                          # table rows follow: the caption of the next table
                 if gap > TABLE_GAP * h:            # a caption is often set a little apart
-                    if gap <= 3 * TABLE_GAP * h and CAPTION.match(texts.get(i, "")):
+                    if caption and gap <= 3 * TABLE_GAP * h:
                         run.append((i, b))
                     break
-                if not up and CAPTION.match(texts.get(i, "")):
-                    after = [r for r in rows if r[1][1] >= b[3]][:3]
-                    if (after and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h
-                            and any(j in numeric for j, _ in after)):
-                        break                      # table rows follow: the caption of the next table
                 run.append((i, b))
                 edge = b[1] if up else b[3]
-                if CAPTION.match(texts.get(i, "")):
+                if caption:
                     break
             near = [r for r in run if (y0 - r[1][1] if up else r[1][3] - y1) <= TABLE_REACH * h]
+            left_out = run[len(near):]
+            if not any(i in numeric and not CAPTION.match(texts.get(i, "")) for i, _ in left_out):
+                if left_out and CAPTION.match(texts.get(left_out[-1][0], "")):
+                    near = run                     # no data row past the reach, up to the caption: all of it
+                left_out = []
             for _, b in near:
                 y0, y1, x0, x1 = min(y0, b[1]), max(y1, b[3]), min(x0, b[0]), max(x1, b[2])
             far = []
-            left_out = run[len(near):]
-            if not any(i in numeric for i, _ in left_out):
-                left_out = []                      # no row of the table is left out: nothing to add
-            top_caption = bool(left_out) and bool(CAPTION.match(texts.get(left_out[-1][0], "")))
-            for j, (i, b) in enumerate(reversed(left_out)):   # from the far end: rows without numbers,
-                heading = up and j == (1 if top_caption else 0)  # and the first row of the table: its
-                if (i in numeric and not heading) or len(far) == 4:   # headings, also "2024 2025"
+            body = 0                               # rows of the table taken, not counting the caption
+            for i, b in reversed(left_out):        # from the far end of the table
+                if CAPTION.match(texts.get(i, "")):
+                    far.append(b)                  # the caption, also with numbers ("at 25 and 50 percent")
+                    continue
+                # above: the first two rows of the table are taken whatever they hold (headings, also in
+                # two rows or as years), then rows without numbers. Below: only rows without numbers.
+                if (i in numeric and not (up and body < 2)) or body == 4:
                     break
                 far.append(b)
+                body += 1
             if far:
                 context.append(("above" if up else "below",
                                 (min(b[0] for b in far), max(0, min(b[1] for b in far) - pad),

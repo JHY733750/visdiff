@@ -214,10 +214,13 @@ Place numbers, borders and the before and after labels are dark grey.
    up to 5 word heights away, and stops after a caption ("Table 1:", "Fig. 2.", "표 1.", "그림 1:"). A
    caption has punctuation or the end of the line after its number, so "Table 1 gives …" is a sentence.
    It can be up to 5.4 word heights from the table. When rows of the table with numbers are past those
-   5 word heights, the caption and the first row of the table above them (the headings, also when
-   they are numbers such as years), and the rows without numbers at the far end below them (notes),
-   become a separate crop. A caption under a table that has table rows right under it is the caption of
-   the next table, and it is left out.
+   5 word heights, a separate crop shows the far end of the table. Above: the caption (also with
+   numbers, such as "at 25 and 50 percent load"), the first two rows of the table whatever they hold
+   (headings, also in two rows or as years; with one heading row, the first row of data too), and then
+   rows without numbers. Below: rows without numbers (notes). When no row of data is past those 5 word
+   heights and the far end is a caption, the crop itself grows to the caption. A caption under a table
+   that has rows with several numbers among the 3 rows right under it is the caption of the next table,
+   and it is left out.
    `pdftoppm` renders only the changed pages, at a resolution where words are about 30 px high. Pillow
    draws the marks.
 8. **Words that only moved.** A paragraph that the text flow moves past a table comes out as a removed
@@ -254,15 +257,17 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   page of a place, the frame round the area of an image that differs (also a change in one colour),
   the sentence about faint differences outside the frame, the caption and headings of a long table,
   the page break between two lines with the repeated heading and link, the page break of each side at
-  its own lines, the 10 pt minimum, headings that are numbers, and the caption of the next table.
+  its own lines, the 10 pt minimum, headings that are numbers or in two rows, a caption with numbers,
+  the caption of the next table (also after a wider gap), and a short table whose caption is far from
+  the change.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is
   a planted edit. The test fails on the old reading order (lines of two columns joined), with the two
   PDFs swapped, with any one edit taken out of the list, and with a wrong page in the list. Two more
   tests check the table crop on both sides (it fails without the table rule, without the stop at
-  the caption, and with an extra crop of the text above the table) and the links and bookmarks of the
-  report.
+  the caption, with an extra crop of the text above the table, and with the body text above the table
+  in the crop) and the links and bookmarks of the report.
 - `tests/test_separation.py` runs a copy of `visdiff.py` in another folder with `python -I`, and runs
   the `visdiff` wrapper.
 

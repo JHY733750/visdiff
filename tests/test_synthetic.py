@@ -615,3 +615,48 @@ def test_lines_at_other_heights_on_the_two_sides_break_between_lines_on_each_sid
     assert len(pieces) >= 3
     for im in pieces[:-1]:
         assert _blank_row(im, im.height - 1)
+
+
+def test_a_caption_with_numbers_and_headings_in_two_rows_are_kept(tmp_path):
+    """The caption has two numbers ("25 and 50 percent"), and the years are in a second heading
+    row under "Measurement year". Fails if the caption is taken for a row of data, or if the
+    second heading row is left out."""
+    rows = [(50, 85, 10, "Table 1: Temperature measured at 25 and 50 percent load."),
+            (50, 113, 10, "Position              Measurement year"),
+            (50, 127, 10, "                         2024 2025 2026")]
+    rows += [(50, 145 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(22)]
+    after = [(x, y, s, t.replace("212.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        shown = _shown(res, pl, side)
+        assert {"25", "50", "percent", "Measurement", "2024", "2026", "999.0" if side == "b" else "212.0"} <= shown
+        assert "Position6" not in shown              # the rows between are left out
+
+
+def test_the_caption_of_the_next_table_is_left_out_also_after_a_wider_gap(tmp_path):
+    """As above, but the second table starts 20 pt lower, so its caption is past the usual row gap.
+    Fails if the wider-gap path for captions takes it without the next-table check."""
+    rows = _table(top=60, n=18, caption="Table 1: Motor temperature in degrees Celsius.")
+    rows += _table(top=385, n=18, caption="Table 2: Fuel pressure in kilopascals.", header="Position Minimum Mean Maximum")
+    after = [(x, y, s, t.replace("210.0", "999.0") if y < 385 else t) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        shown = _shown(res, pl, side)
+        assert {"Motor", "January"} <= shown and "Fuel" not in shown
+
+
+def test_a_short_table_with_its_caption_far_from_the_change_is_one_crop(tmp_path):
+    """The caption (with numbers) is more than 5 word heights above the changed row, but no row of
+    data is left out between them. The crop must take the caption in one piece, with no strip that
+    says rows are not shown. Fails if the caption is left out, or comes as a separate crop."""
+    rows = [(50, 85, 10, "Table 1: Temperature at 25 and 50 percent load."),
+            (50, 113, 10, "Position January February March")]
+    rows += [(50, 131 + k * 14, 10, f"Position{k + 1}  {100 + k:.1f}  {200 + k:.1f}  {300 + k:.1f}") for k in range(4)]
+    after = [(x, y, s, t.replace("203.0", "999.0")) for x, y, s, t in rows]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": rows}], [{"text": after}]))
+    (pl,) = res.places
+    for side in "ab":
+        assert {"25", "percent", "January"} <= _shown(res, pl, side)
+        assert not pl.context.get(side)
