@@ -128,6 +128,7 @@ class Doc:
     heights: dict = field(default_factory=dict)    # page index -> median word height
     images: list = field(default_factory=list)     # (page, box, hash, file)
     table_rows: set = field(default_factory=set)   # row indices of rows that are table rows
+    cells: dict = field(default_factory=dict)      # row index -> (page, cell number): the lines of one table row
 
     def label(self, p: int) -> str:
         lab = self.labels.get(p)
@@ -289,9 +290,12 @@ def _column_gap(words: list, h: float):
         """The number of lines that have TEXT_WORDS words or more between x0 and x1."""
         per: Counter = Counter(y for y, x in text if x0 < x < x1)
         return sum(1 for n in per.values() if n >= TEXT_WORDS)
+    # a row of a table with sentences in its cells has two lines, the second one maybe short: each
+    # cell is a column of its own. A short region needs fewer lines of running text, one less than it has.
+    need = min(TEXT_LINES, max(1, len({y for y, _ in text}) - 1))
     best = None
     for g0, g1 in gaps:
-        if (text_lines(float("-inf"), g0) >= TEXT_LINES and text_lines(g1, float("inf")) >= 1
+        if (text_lines(float("-inf"), g0) >= need and text_lines(g1, float("inf")) >= 1
                 and (best is None or g1 - g0 > best[1] - best[0])):
             best = (g0, g1)
     return best
@@ -311,64 +315,72 @@ def _bands(words: list, h: float) -> list:
     return out
 
 
-def _cuts(words: list, h: float, depth: int = 0) -> list:
+def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> list:
     """The words of a region in reading order, as groups: a recursive cut of the page. A region is
     split at the gap between two columns of running text, and the columns are read from left to
     right. A region without such a gap is split into bands, read from top to bottom. Bands next to
     each other that have the same column gap are one region again, so that an empty strip that
     happens to cross both columns does not change the order; so is a band that lies in one of the
     columns (the rest of the long column beside a short one). Each part is cut again."""
+    cells = {} if cells is None else cells
     if len(words) < 2 or depth > 40:
         return [words]
     gap = _column_gap(words, h)
     if gap:
         mid = (gap[0] + gap[1]) / 2
-        return (_cuts([w for w in words if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1)
-                + _cuts([w for w in words if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1))
+        return (_cuts([w for w in words if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1, cells)
+                + _cuts([w for w in words if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1, cells))
     bands = _bands(words, h)
     if len(bands) == 1:
         return [words]
     def clear(ws, g):                              # no word of ws crosses the middle of the gap g
         mid = (g[0] + g[1]) / 2                    # (the lines of one band can end before the others)
         return all(not b[0] < mid < b[2] for b, _ in ws)
-    groups: list = []                              # [words, column gap]
+    groups: list = []                              # [words, column gap, bands]
     for band in bands:
         g = _column_gap(band, h)
         last = groups[-1][1] if groups else None
         if g and last and g[0] < last[1] and last[0] < g[1]:
-            groups[-1] = [groups[-1][0] + band, (max(g[0], last[0]), min(g[1], last[1]))]
+            groups[-1] = [groups[-1][0] + band, (max(g[0], last[0]), min(g[1], last[1])), groups[-1][2] + [band]]
         elif last and not g and clear(band, last):
             groups[-1][0] += band                  # a band in one of the columns, below a short one
+            groups[-1][2].append(band)
         elif g and groups and not last and clear(groups[-1][0], g):
-            groups[-1] = [groups[-1][0] + band, g]
+            groups[-1] = [groups[-1][0] + band, g, groups[-1][2] + [band]]
         else:
-            groups.append([band, g])
+            groups.append([band, g, [band]])
     out = []
-    for ws, g in groups:
+    for ws, g, parts in groups:
+        if g and len(parts) >= 2 and all(len({round(b[1]) for b, _ in part}) <= TEXT_LINES for part in parts):
+            for part in parts:                     # short bands in columns: the rows of a table, each
+                cid = len(set(cells.values())) + 1 # with its cells
+                cells.update((id(w), cid) for w in part)
         if g and len(groups) == 1:                 # all bands share one gap: split there
             mid = (g[0] + g[1]) / 2
-            out += _cuts([w for w in ws if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1)
-            out += _cuts([w for w in ws if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1)
+            out += _cuts([w for w in ws if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1, cells)
+            out += _cuts([w for w in ws if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1, cells)
         else:
-            out += _cuts(ws, h, depth + 1) if len(groups) > 1 else [ws]
+            out += _cuts(ws, h, depth + 1, cells) if len(groups) > 1 else [ws]
     return out
 
 
 def _order(lines: list, h: float) -> list:
-    """Groups of lines in reading order. pdftotext joins the lines of two columns into one line when
-    their baselines agree, and it gives each cell of a wide table as a line of its own, so the page
-    is cut at the level of words, and the words of each group are made into lines again."""
-    out = []
-    for group in _cuts([w for _, ws in lines for w in ws], h):
+    """Groups of lines in reading order, each with its cell: (lines, cell number or None). pdftotext
+    joins the lines of two columns into one line when their baselines agree, and it gives each cell
+    of a wide table as a line of its own, so the page is cut at the level of words, and the words of
+    each group are made into lines again. A cell number is shared by the cells of one table row."""
+    out, cells = [], {}
+    for group in _cuts([w for _, ws in lines for w in ws], h, cells=cells):
         rows: list = []
-        for b, t in sorted(group, key=lambda w: (w[0][1], w[0][0])):
+        for w in sorted(group, key=lambda w: (w[0][1], w[0][0])):
+            b = w[0]
             if rows and abs(b[1] - rows[-1][0][1]) < LINE_TOL * h:
                 r = rows[-1]
                 r[0] = (min(r[0][0], b[0]), min(r[0][1], b[1]), max(r[0][2], b[2]), max(r[0][3], b[3]))
-                r[1].append((b, t))
+                r[1].append(w)
             else:
-                rows.append([b, [(b, t)]])
-        out.append([(tuple(box), sorted(ws, key=lambda w: w[0][0])) for box, ws in rows])
+                rows.append([b, [w]])
+        out.append(([(tuple(box), sorted(ws, key=lambda w: w[0][0])) for box, ws in rows], cells.get(id(group[0]))))
     return out
 
 
@@ -425,7 +437,8 @@ def read(doc: Doc, counts: Counter) -> None:
             continue
         h = doc.heights[p] = hs[len(hs) // 2]
         rows = []
-        for leaf in _order(lines, h):
+        row_cell = []
+        for leaf, cell in _order(lines, h):
             leaf_rows = []
             for box, words in sorted(leaf, key=lambda ln: (ln[0][1], ln[0][0])):
                 r = leaf_rows[-1] if leaf_rows else None
@@ -435,8 +448,14 @@ def read(doc: Doc, counts: Counter) -> None:
                 else:
                     leaf_rows.append([box, list(words)])
             rows += leaf_rows
+            row_cell += [cell] * len(leaf_rows)
         W, H = doc.sizes[p]
         nums = [sum(1 for _, t in words if NUMBER.match(t)) for _, words in rows]
+
+        def cells(words):                          # the gaps of CELL_GAP or more inside a row
+            xs = sorted(b for b, _ in words)
+            return sum(1 for a, b in zip(xs, xs[1:]) if b[0] - a[2] >= CELL_GAP * h)
+        gaps = [cells(words) for _, words in rows]
         for k, (box, words) in enumerate(rows):
             m = PAGE_NUMBER.match("".join(t for _, t in words)) if len(words) <= 3 else None
             if m and (box[1] > H * (1 - PAGE_BAND) or box[3] < H * PAGE_BAND):
@@ -449,9 +468,12 @@ def read(doc: Doc, counts: Counter) -> None:
             # "Not measured" must not take the place away from the number beside it.
             table = nums[k] >= 2 or (nums[k] == 1 and any(0 <= j < len(nums) and nums[j] >= 2 for j in (k - 1, k + 1)))
             doc.rows.append((p, box))
-            xs = sorted(b for b, _ in words)
-            cells = sum(1 for a, b in zip(xs, xs[1:]) if b[0] - a[2] >= CELL_GAP * h)
-            if table or cells >= 2:                # numbers, or words in cells: "Supply  Checked  Accepted"
+            # numbers, or words in cells ("Supply  Checked  Accepted"), or a label and one cell in rows
+            # next to each other ("Supply  112"): running text has no gap that wide inside a line
+            if row_cell[k] is not None:            # a line of a cell of a table row
+                doc.cells[len(doc.rows) - 1] = (p, row_cell[k])
+            if (table or gaps[k] >= 2 or row_cell[k] is not None
+                    or (gaps[k] == 1 and any(0 <= j < len(gaps) and gaps[j] >= 1 for j in (k - 1, k + 1)))):
                 doc.table_rows.add(len(doc.rows) - 1)
             for wbox, t in sorted(words, key=lambda w: w[0][0]):
                 b = round(wbox[0] / (NUMBER_BUCKET * h)) if table and NUMBER.match(t) else None
@@ -657,7 +679,7 @@ def _row_texts(doc: Doc) -> dict:
 
 
 def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
-    """(crop, context crops). The crop is in whole rows, so that no line is cut through. The crop of
+    """(crop, context crops). The crop is in whole rows, as wide as its rows, so that no line is cut. The crop of
     a table row also takes the rows near it, across small gaps, and as wide as they are: the column
     headings and the caption, which say what a number in the row means. It stops after a caption
     ("Table 1: …"). When the table goes on past TABLE_REACH, its far end is found, and the rows
@@ -669,12 +691,24 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
     for _, b in rows:
         if b[1] < y1 and y0 < b[3]:
             y0, y1 = min(y0, b[1]), max(y1, b[3])
+    mates = {doc.cells[i] for i, b in rows if b[1] < y1 and y0 < b[3] and i in doc.cells}
+    if mates:                                      # the other cells of the table row: the condition
+        for i, c in doc.cells.items():             # beside an edited action
+            if c in mates:
+                b = doc.rows[i][1]
+                x0, y0, x1, y1 = min(x0, b[0]), min(y0, b[1]), max(x1, b[2]), max(y1, b[3])
+        rows = sorted(((i, b) for i, (q, b) in enumerate(doc.rows) if q == p and b[0] < x1 and x0 < b[2]),
+                      key=lambda r: r[1][1])
+    for _, b in rows:                              # and whole lines: a short last line of a paragraph
+        if b[1] < y1 and y0 < b[3]:                # must not cut the line above it
+            x0, x1 = min(x0, b[0]), max(x1, b[2])
     W, H = doc.sizes[p]
     pad = 0.15 * h
     context = []
     if table:
         texts = _row_texts(doc)
-        numeric = {wd.row for wd in doc.words if wd.bucket is not None}
+        # the rows of the table: rows of several numbers, and rows in cells ("Supply  112")
+        numeric = {wd.row for wd in doc.words if wd.bucket is not None} | doc.table_rows
         captions = set()                           # the rows of each caption: a caption line that does not
         for k, (i, _) in enumerate(rows):          # end with a full stop or a colon goes on, up to 3 lines
             if CAPTION.match(texts.get(i, "")):
@@ -701,8 +735,8 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
                         break
                 elif caption and not up and next_table(b):
                     break                          # table rows follow: the caption of the next table
-                elif gap > TABLE_GAP * h and not (caption and gap <= 3 * TABLE_GAP * h):
-                    break                          # a caption is often set a little apart; other rows are not
+                elif gap > TABLE_GAP * h and not ((caption or i in numeric) and gap <= 3 * TABLE_GAP * h):
+                    break                          # a caption, or the heading row, is often set a little apart
                 run.append((i, b))
                 edge = b[1] if up else b[3]
                 if caption and (first or not up):

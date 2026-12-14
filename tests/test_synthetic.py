@@ -881,3 +881,42 @@ def test_a_removed_table_row_shows_the_headings_on_both_sides(tmp_path):
     (pl,) = res.places
     for side in "ab":
         assert {"Temperature", "January"} <= _shown(res, pl, side)
+
+
+@pytest.mark.parametrize("name", ["procedure-table-reflow-long-title-and-caption", "prose-table-reflow-unchanged"])
+def test_sentences_that_wrap_otherwise_in_table_cells_are_no_change(tmp_path, name):
+    """tests/data/NAME-*.pdf (eighth independent review): a table whose cells hold sentences, set
+    narrower, so the sentences wrap at other words; no word changed. Fails if the table is read
+    across the cells line by line: then the order of the words changes, and words look moved."""
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a)[:30]) for c in res.changes] == []
+
+
+def test_a_table_with_a_label_and_one_number_in_each_row_shows_its_headings(tmp_path):
+    """tests/data/two-cell-numeric-table-*.pdf: rows of a label and one number; 112 became 999.
+    Fails if such rows are not table rows: then the crop has no caption and no heading."""
+    res = compare(tmp_path, DATA / "two-cell-numeric-table-before.pdf", DATA / "two-cell-numeric-table-after.pdf")
+    (pl,) = res.places
+    for side in "ab":
+        assert {"Supply", "Temperature", "(degrees", "Celsius)", "test."} <= _shown(res, pl, side)   # heading, caption
+
+
+def test_the_crop_of_a_paragraph_has_whole_lines(tmp_path):
+    """tests/data/single-column-short-final-line-*.pdf: 42 became 43 on a short last line of a
+    paragraph. Fails if the crop is only as wide as the change: then the line above is cut, and the
+    words that say what was measured ("coolant outlet") are not shown."""
+    res = compare(tmp_path, DATA / "single-column-short-final-line-before.pdf", DATA / "single-column-short-final-line-after.pdf")
+    (pl,) = res.places
+    for side in "ab":
+        assert {"coolant", "outlet", "42" if side == "a" else "43"} <= _shown(res, pl, side)
+
+
+def test_an_edit_in_a_table_cell_shows_the_whole_table_row(tmp_path):
+    """tests/data/procedure-table-edit-*.pdf (eighth independent review): a table of conditions and
+    actions, sentences in each cell, set narrower; "Remove" became "Retain" in an action. Fails if
+    the crop has only the edited cell: the condition beside it says when the action applies."""
+    res = compare(tmp_path, DATA / "procedure-table-edit-before.pdf", DATA / "procedure-table-edit-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "Remove", "Retain")]
+    (pl,) = res.places
+    for side in "ab":
+        assert {"housing", "damage", "protective", "Required", "action"} <= _shown(res, pl, side)

@@ -195,8 +195,10 @@ Place numbers, borders and the before and after labels are dark grey.
    `%%EOF` at its end is a build that is still writing it.
 2. **Reading order.** Each page is cut recursively, at the level of words. A region is split at the
    gap between two columns of running text, and the columns are read from left to right. Such a gap
-   is a strip at least 0.6 word heights wide with no word in it, and it counts only when 3 lines or
-   more before it, and one line or more after it, have 4 words or more that are not numbers. The gaps
+   is a strip at least 0.6 word heights wide with no word in it, and it counts only when lines before
+   it (3, or one less than the region has when it is shorter) and one line or more after it have 4
+   words or more that are not numbers. So a table whose cells hold sentences is read cell by cell, and
+   a sentence that wraps at another word in its cell is no change. The gaps
    between table columns do not count, because table cells are numbers and short words, so the rows
    of a table stay whole. A region without such a gap is split into bands at empty strips at least 0.8
    word heights high: a title, a table across both columns, a footnote. Bands next to each other with
@@ -212,8 +214,9 @@ Place numbers, borders and the before and after labels are dark grey.
    this would make each reflow a change, so it applies only to table rows. A row with one number next
    to a row of several is a table row too, so that a cell that says "Not measured" and becomes "212"
    does not mark the unchanged number beside it. A row whose words are split into cells by 2 gaps or
-   more of at least 1.5 word heights is a table row for the crop (step 7), also without numbers. A
-   place that is in a table on one side is in a table on both sides (a removed row).
+   more of at least 1.5 word heights is a table row for the crop (step 7), also without numbers, and
+   so are rows with one such gap next to each other (a label and one value), and the lines of cells.
+   A place that is in a table on one side is in a table on both sides (a removed row).
 4. `difflib.SequenceMatcher` aligns the two sequences in one pass.
 5. A second pass finds moves: one to four removed runs and one to four added runs with the same text
    without spaces. A move of fewer than three words counts only within 30 words of its old place, so
@@ -222,7 +225,9 @@ Place numbers, borders and the before and after labels are dark grey.
    so an image that only moved is no change. A gone image and a new image at most three pages apart are
    one image replaced, nearest first.
 7. Changes in one column less than three word heights apart make one place. Its crop is grown to whole
-   rows. For a table row, the crop also takes the rows near it, across gaps of up to 1.8 word heights and
+   rows, as wide as its rows, so that a short last line does not cut the line above it. When bands
+   that are all short share a column gap, each band is a table row and its parts are cells: a crop
+   with one cell takes the whole table row (the condition beside an edited action). For a table row, the crop also takes the rows near it, across gaps of up to 1.8 word heights and
    up to 5 word heights away, and stops after a caption ("Table 1:", "Fig. 2.", "표 1.", "그림 1:"). A
    caption has punctuation or the end of the line after its number, so "Table 1 gives …" is a sentence.
    It can be up to 5.4 word heights from the table. When rows of the table with numbers are past those
@@ -282,7 +287,9 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   numbered list with a short last column, a footnote, and references that end near the bottom of the
   first column. The tests check that nothing is reported. From the seventh review: a table across both
   columns with labels of four words, a missing value that is filled, and a table of words across both
-  columns, with and without an edit.
+  columns, with and without an edit. From the eighth review: tables with sentences in their cells,
+  set narrower, with and without an edit; a table of a label and one number in each row; and a
+  paragraph whose short last line changed.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is
