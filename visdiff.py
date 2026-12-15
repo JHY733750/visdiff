@@ -350,10 +350,18 @@ def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> l
         else:
             groups.append([band, g, [band]])
     out = []
-    for ws, g, parts in groups:
-        if g and len(parts) >= 2 and all(len({round(b[1]) for b, _ in part}) <= TEXT_LINES for part in parts):
-            for part in parts:                     # short bands in columns: the rows of a table, each
-                cid = len(set(cells.values())) + 1 # with its cells
+    for index, (ws, g, parts) in enumerate(groups):
+        preceding = groups[index - 1][0] if index else []
+        caption = CAPTION.match(" ".join(t for b, t in sorted(preceding, key=lambda w: (w[0][1], w[0][0]))))
+        captioned = (caption and caption.group(1).lower() in ("table", "tab.", "표")
+                     and min(b[1] for b, _ in ws) - max(b[3] for b, _ in preceding) <= 3 * TABLE_GAP * h)
+        paired = g and all(any(b[2] <= g[0] for b, _ in part)
+                           and any(b[0] >= g[1] for b, _ in part) for part in parts)
+        short = all(len({round(b[1]) for b, _ in part}) <= TEXT_LINES for part in parts)
+        if g and len(parts) >= 2 and (short or (captioned and paired)):
+            # A nearby table caption also identifies longer paired cells.
+            for part in parts:
+                cid = len(set(cells.values())) + 1
                 cells.update((id(w), cid) for w in part)
         if g and len(groups) == 1:                 # all bands share one gap: split there
             mid = (g[0] + g[1]) / 2
@@ -717,6 +725,43 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
                     if texts.get(j, "").rstrip().endswith((".", ":")):
                         break
 
+        # Wrapped headings can end farther from the data than ordinary lines do.
+        # Require a caption and alignment with at least two columns of the first data row.
+        words_by_row: dict = {}
+        for word in doc.words:
+            if word.page == p:
+                words_by_row.setdefault(word.row, []).append(word.box)
+
+        def cell_starts(row):
+            boxes = sorted(words_by_row.get(row, []))
+            return [b[0] for n, b in enumerate(boxes)
+                    if n == 0 or b[0] - boxes[n - 1][2] >= CELL_GAP * h]
+
+        headings = set()
+        for k, (i, b) in enumerate(rows):
+            if i not in numeric or not k or rows[k - 1][0] in numeric:
+                continue
+            anchors = cell_starts(i)
+            if len(anchors) < 2:
+                continue
+            candidates, edge = [], b[1]
+            for j, above in reversed(rows[:k]):
+                if edge - above[3] > 3 * TABLE_GAP * h or j in numeric:
+                    break
+                if j in captions:
+                    matched = set()
+                    aligned = bool(candidates)
+                    for row in candidates:
+                        for start in cell_starts(row):
+                            near = {a for a in anchors if abs(start - a) <= h}
+                            aligned = aligned and bool(near)
+                            matched.update(near)
+                    if aligned and len(matched) >= 2:
+                        headings.update(candidates)
+                    break
+                candidates.append(j)
+                edge = above[1]
+
         def next_table(b: tuple) -> bool:
             """A caption under a table with table rows right under it introduces the next table."""
             after = [r for r in rows if r[1][1] >= b[3]][:3]   # two rows of numbers: one is a note ("25 runs
@@ -735,7 +780,7 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
                         break
                 elif caption and not up and next_table(b):
                     break                          # table rows follow: the caption of the next table
-                elif gap > TABLE_GAP * h and not ((caption or i in numeric) and gap <= 3 * TABLE_GAP * h):
+                elif gap > TABLE_GAP * h and not ((caption or i in numeric or i in headings) and gap <= 3 * TABLE_GAP * h):
                     break                          # a caption, or the heading row, is often set a little apart
                 run.append((i, b))
                 edge = b[1] if up else b[3]
@@ -759,7 +804,7 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
             far = []
             body = 0                               # rows of the table taken, not counting the caption
             for i, b in reversed(left_out):        # from the far end of the table
-                if i in captions:
+                if i in captions or i in headings:
                     far.append(b)                  # the caption, also with numbers ("at 25 and 50 percent")
                     continue
                 # above: the first two rows of the table are taken whatever they hold (headings, also in

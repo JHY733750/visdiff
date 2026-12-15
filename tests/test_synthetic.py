@@ -920,3 +920,59 @@ def test_an_edit_in_a_table_cell_shows_the_whole_table_row(tmp_path):
     (pl,) = res.places
     for side in "ab":
         assert {"housing", "damage", "protective", "Required", "action"} <= _shown(res, pl, side)
+
+
+def test_long_table_cells_keep_complete_condition_action_and_headings(tmp_path):
+    """Four-line cells must retain both complete sentences and their table heading."""
+    res = compare(tmp_path, DATA / "long-prose-table-edit-before.pdf", DATA / "long-prose-table-edit-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "Remove", "Retain")]
+    condition = ("The motor housing shows visible damage around the upper mounting plate. "
+                 "The protective cover remains secure, but the inspection reveals a crack extending toward the cable entry.")
+    action = ("the protective cover and inspect the internal components for further damage. "
+              "Record the crack length and ask the workshop to inspect the mounting points before operation.")
+    heading = "Table 1: Inspection and maintenance actions for mechanical components. Observed condition Required maintenance action"
+    for side in "ab":
+        expected = set((condition + " " + action + " " + heading).split()) | {"Remove" if side == "a" else "Retain"}
+        assert expected <= _shown(res, res.places[0], side)
+
+
+def test_long_table_cells_reflow_without_a_reported_change(tmp_path):
+    res = compare(tmp_path, DATA / "long-prose-table-reflow-before.pdf", DATA / "long-prose-table-reflow-after.pdf")
+    assert res.changes == []
+
+
+def test_wrapped_table_heading_retains_measurement_units_and_caption(tmp_path):
+    res = compare(tmp_path, DATA / "wrapped-table-heading-before.pdf", DATA / "wrapped-table-heading-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "112", "999")]
+    heading = "Table 1: Surface temperatures after the endurance test. Component Surface temperature at the end of the test (degrees Celsius)"
+    for side in "ab":
+        assert set(heading.split()) | {"Supply"} <= _shown(res, res.places[0], side)
+
+
+def test_a_long_wrapped_heading_is_kept_as_one_block(tmp_path):
+    heading = ["Surface temperature", "at the end of the test", "measured at the outer casing",
+               "after the motor stops", "(degrees Celsius)"]
+    lines = [(50, 96, 10, "Table 1: Temperatures after the endurance test."), (50, 124, 10, "Component")]
+    lines += column(360, 124, heading)
+    lines += [(x, 208 + k * 22, 10, text) for k in range(16)
+              for x, text in [(50, f"Position {k}"), (360, str(100 + k))]]
+    after = [(x, y, size, "999" if text == "112" else text) for x, y, size, text in lines]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": lines}], [{"text": after}]))
+    for side in "ab":
+        assert set(" ".join(heading).split()) <= _shown(res, res.places[0], side)
+
+
+def test_long_parallel_paragraphs_do_not_share_a_table_crop(tmp_path):
+    left = ["The inlet hose shows a coolant leak", "near the lower mounting bracket.",
+            "The connection remains secure after", "the technician finishes the inspection."]
+    right = ["The outlet pressure remains stable", "during the final inspection period.",
+             "The pump reaches its operating speed", "before the vehicle returns to service."]
+    lines = [(50, 55, 16, "Vehicle inspection and maintenance observations")]
+    for top in (100, 190, 280):
+        lines += column(50, top, left) + column(310, top, right)
+    after = [(x, y, size, text.replace("stable", "low") if y == 190 and x == 310 else text)
+             for x, y, size, text in lines]
+    res = compare(tmp_path, *pair(tmp_path, [{"text": lines}], [{"text": after}]))
+    assert len(res.places) == 1
+    for side in "ab":
+        assert "hose" not in _shown(res, res.places[0], side)

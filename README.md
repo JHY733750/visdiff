@@ -240,6 +240,10 @@ Place numbers, borders and the before and after labels are dark grey.
    table, and it is left out (one such row can be a note, such as "means of 25 runs at 50 percent").
    A caption line that does not end with a full stop or a colon goes on in the next line, up to 3 lines.
    All lines of a caption are taken together, also when the caption is set a little apart.
+   A nearby table caption also identifies longer cells when each band has text on both sides of the shared column gap.
+   The crop then includes both complete cells, without a line-count limit.
+   Wrapped headings can cross the wider gap above the data when a caption precedes them and their starts align with the table columns.
+   At least two columns must align. The complete heading block is retained.
    `pdftoppm` renders only the changed pages, at a resolution where words are about 30 px high. Pillow
    draws the marks.
 8. **Words that only moved.** A paragraph that the text flow moves past a table comes out as a removed
@@ -290,6 +294,9 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   columns, with and without an edit. From the eighth review: tables with sentences in their cells,
   set narrower, with and without an edit; a table of a label and one number in each row; and a
   paragraph whose short last line changed.
+  The resumed review added long prose cells with and without an edit, plus a numeric table with a wrapped heading.
+  These pairs check complete conditions, actions, captions, measurement names, and units on both sides.
+  Generated controls check longer headings and keep ordinary parallel paragraphs in separate crops.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is
