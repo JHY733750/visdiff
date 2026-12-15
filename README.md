@@ -301,6 +301,9 @@ The tests never skip. They need poppler and Pillow, and the tests also use `pdfi
   Generated controls check longer headings and keep ordinary parallel paragraphs in separate crops.
   Further pairs cover captions below long cells and wrapped headings with centered or right-aligned text.
   A control rejects the caption of a following table when the changed text consists of ordinary parallel paragraphs.
+  Wrapped captions also have first-row and last-row edits, plus an unchanged reflow control.
+  Three-column tables check all heading lines, including units, with centered and right-aligned text.
+  A short-column fixture checks that separating captions does not change the reading order beside ordinary text.
 - `tests/test_fixtures.py` uses the example pair in `examples/`, a two-column note built with XeLaTeX.
   `examples/expected.txt` lists the planted edits, written from the source. The test checks both
   directions: each planted edit is found on its printed page, and each change that visdiff reports is

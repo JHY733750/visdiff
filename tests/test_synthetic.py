@@ -985,3 +985,46 @@ def test_long_parallel_paragraphs_do_not_share_a_table_crop(tmp_path, following_
     assert len(res.places) == 1
     for side in "ab":
         assert "hose" not in _shown(res, res.places[0], side)
+
+
+@pytest.mark.parametrize("position, before, after, condition, action", [
+    ("first", "Replace", "Retain",
+     "The inlet hose shows a small coolant leak near the lower mounting bracket. "
+     "The leak remains visible after the connection is tightened and the system is filled again.",
+     "the damaged hose and inspect the adjacent seal before starting the motor. "
+     "Record the replacement date and repeat the leak test with the housing cover in place."),
+    ("last", "Check", "Inspect",
+     "The outlet pressure falls below the specified limit during the final inspection. "
+     "The inlet supply is stable, and no visible leak appears at either connection during the test.",
+     "the filter for debris and confirm that the pump reaches its operating speed. "
+     "Measure the pressure at both connections before returning the vehicle to normal service."),
+])
+def test_wrapped_caption_keeps_complete_paired_table_cells(tmp_path, position, before, after, condition, action):
+    name = f"long-{position}-row-wrapped-caption"
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", before, after)]
+    heading = ("Observed condition Required maintenance action Table 1: Inspection and maintenance actions for "
+               "mechanical components after the endurance test.")
+    for side, changed in [("a", before), ("b", after)]:
+        assert set((condition + " " + action + " " + heading).split()) | {changed} <= _shown(res, res.places[0], side)
+
+
+def test_wrapped_caption_table_reflow_has_no_changes(tmp_path):
+    res = compare(tmp_path, DATA / "long-wrapped-caption-reflow-before.pdf", DATA / "long-wrapped-caption-reflow-after.pdf")
+    assert res.changes == []
+
+
+@pytest.mark.parametrize("name", ["three-columns-centered-caption-above", "three-columns-centered-caption-below",
+                                  "three-columns-right-caption-below"])
+def test_three_column_table_keeps_complete_wrapped_headings(tmp_path, name):
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "112", "999")]
+    heading = ("Table 1: Mean and maximum surface temperatures after the endurance test. "
+               "Component Mean Maximum surface temperature (degrees Celsius) Supply")
+    for side in "ab":
+        assert set(heading.split()) <= _shown(res, res.places[0], side)
+
+
+def test_caption_beside_a_short_text_column_preserves_reading_order(tmp_path):
+    res = compare(tmp_path, DATA / "short-column-table-value-edit-before.pdf", DATA / "short-column-table-value-edit-after.pdf")
+    assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "204", "999")]

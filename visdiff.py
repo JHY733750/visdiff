@@ -357,7 +357,11 @@ def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> l
     for band in bands:
         g = _column_gap(band, h)
         last = groups[-1][1] if groups else None
-        if g and last and g[0] < last[1] and last[0] < g[1]:
+        # Keep captions separate from repeated cell bands. A single prose band can still continue in its column.
+        if ((_table_caption(band) and last and len(groups[-1][2]) >= 2)
+                or (groups and _table_caption(groups[-1][0]))):
+            groups.append([band, g, [band]])
+        elif g and last and g[0] < last[1] and last[0] < g[1]:
             groups[-1] = [groups[-1][0] + band, (max(g[0], last[0]), min(g[1], last[1])), groups[-1][2] + [band]]
         elif last and not g and clear(band, last):
             groups[-1][0] += band                  # a band in one of the columns, below a short one
@@ -742,7 +746,8 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
     if table:
         texts = _row_texts(doc)
         # the rows of the table: rows of several numbers, and rows in cells ("Supply  112")
-        numeric = {wd.row for wd in doc.words if wd.bucket is not None} | doc.table_rows
+        number_rows = {wd.row for wd in doc.words if wd.bucket is not None}
+        numeric = number_rows | doc.table_rows
         captions = set()                           # the rows of each caption: a caption line that does not
         for k, (i, _) in enumerate(rows):          # end with a full stop or a colon goes on, up to 3 lines
             if CAPTION.match(texts.get(i, "")):
@@ -766,7 +771,11 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
 
         headings = set()
         for k, (i, b) in enumerate(rows):
-            if i not in numeric or not k or rows[k - 1][0] in numeric:
+            if i not in numeric or not k:
+                continue
+            previous = rows[k - 1][0]
+            # Wide spaces also classify headings as table rows. Start again at the first row with numbers.
+            if previous in numeric and (i not in number_rows or previous in number_rows):
                 continue
             spans = _cell_spans(words_by_row.get(i, []), h)
             if len(spans) < 2:
@@ -774,7 +783,7 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
             edges = [float("-inf")] + [(a[1] + c[0]) / 2 for a, c in zip(spans, spans[1:])] + [float("inf")]
             candidates, matched, edge, captioned = [], set(), b[1], False
             for j, above in reversed(rows[:k]):
-                if edge - above[3] > 3 * TABLE_GAP * h or j in numeric:
+                if edge - above[3] > 3 * TABLE_GAP * h or j in number_rows:
                     break
                 if j in captions:
                     captioned = True
@@ -833,7 +842,7 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
             near = [r for r in run if (y0 - r[1][1] if up else r[1][3] - y1) <= TABLE_REACH * h]
             left_out = run[len(near):]
             if not any(i in numeric and not CAPTION.match(texts.get(i, "")) for i, _ in left_out):
-                if left_out and CAPTION.match(texts.get(left_out[-1][0], "")):
+                if any(i in captions for i, _ in left_out):
                     near = run                     # no data row past the reach, up to the caption: all of it
                 left_out = []
             for _, b in near:
