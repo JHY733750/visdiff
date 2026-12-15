@@ -922,9 +922,10 @@ def test_an_edit_in_a_table_cell_shows_the_whole_table_row(tmp_path):
         assert {"housing", "damage", "protective", "Required", "action"} <= _shown(res, pl, side)
 
 
-def test_long_table_cells_keep_complete_condition_action_and_headings(tmp_path):
+@pytest.mark.parametrize("name", ["long-prose-table-edit", "long-cells-bottom-caption"])
+def test_long_table_cells_keep_complete_condition_action_and_headings(tmp_path, name):
     """Four-line cells must retain both complete sentences and their table heading."""
-    res = compare(tmp_path, DATA / "long-prose-table-edit-before.pdf", DATA / "long-prose-table-edit-after.pdf")
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
     assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "Remove", "Retain")]
     condition = ("The motor housing shows visible damage around the upper mounting plate. "
                  "The protective cover remains secure, but the inspection reveals a crack extending toward the cable entry.")
@@ -936,13 +937,16 @@ def test_long_table_cells_keep_complete_condition_action_and_headings(tmp_path):
         assert expected <= _shown(res, res.places[0], side)
 
 
-def test_long_table_cells_reflow_without_a_reported_change(tmp_path):
-    res = compare(tmp_path, DATA / "long-prose-table-reflow-before.pdf", DATA / "long-prose-table-reflow-after.pdf")
+@pytest.mark.parametrize("name", ["long-prose-table-reflow", "long-cells-bottom-caption-reflow-control"])
+def test_long_table_cells_reflow_without_a_reported_change(tmp_path, name):
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
     assert res.changes == []
 
 
-def test_wrapped_table_heading_retains_measurement_units_and_caption(tmp_path):
-    res = compare(tmp_path, DATA / "wrapped-table-heading-before.pdf", DATA / "wrapped-table-heading-after.pdf")
+@pytest.mark.parametrize("name", ["wrapped-table-heading", "centered-wrapped-headings",
+                                  "right-aligned-wrapped-headings", "wrapped-headings-bottom-caption"])
+def test_wrapped_table_heading_retains_measurement_units_and_caption(tmp_path, name):
+    res = compare(tmp_path, DATA / f"{name}-before.pdf", DATA / f"{name}-after.pdf")
     assert [(c.kind, v.text(res.a, c.a), v.text(res.b, c.b)) for c in res.changes] == [("replaced", "112", "999")]
     heading = "Table 1: Surface temperatures after the endurance test. Component Surface temperature at the end of the test (degrees Celsius)"
     for side in "ab":
@@ -962,7 +966,8 @@ def test_a_long_wrapped_heading_is_kept_as_one_block(tmp_path):
         assert set(" ".join(heading).split()) <= _shown(res, res.places[0], side)
 
 
-def test_long_parallel_paragraphs_do_not_share_a_table_crop(tmp_path):
+@pytest.mark.parametrize("following_table", [False, True])
+def test_long_parallel_paragraphs_do_not_share_a_table_crop(tmp_path, following_table):
     left = ["The inlet hose shows a coolant leak", "near the lower mounting bracket.",
             "The connection remains secure after", "the technician finishes the inspection."]
     right = ["The outlet pressure remains stable", "during the final inspection period.",
@@ -970,6 +975,10 @@ def test_long_parallel_paragraphs_do_not_share_a_table_crop(tmp_path):
     lines = [(50, 55, 16, "Vehicle inspection and maintenance observations")]
     for top in (100, 190, 280):
         lines += column(50, top, left) + column(310, top, right)
+    if following_table:
+        lines += [(50, 355, 10, "Table 2: Results from the subsequent vehicle inspection.")]
+        lines += [(x, top, 10, text) for top in (380, 394, 408)
+                  for x, text in [(50, "Position"), (310, "100"), (440, "200")]]
     after = [(x, y, size, text.replace("stable", "low") if y == 190 and x == 310 else text)
              for x, y, size, text in lines]
     res = compare(tmp_path, *pair(tmp_path, [{"text": lines}], [{"text": after}]))

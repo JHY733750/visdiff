@@ -315,6 +315,23 @@ def _bands(words: list, h: float) -> list:
     return out
 
 
+def _cell_spans(boxes: list, h: float) -> list:
+    """Return the horizontal spans of cells separated by wide spaces."""
+    spans = []
+    for b in sorted(boxes):
+        if not spans or b[0] - spans[-1][1] >= CELL_GAP * h:
+            spans.append((b[0], b[2]))
+        else:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], b[2]))
+    return spans
+
+
+def _table_caption(words: list) -> bool:
+    text = " ".join(t for b, t in sorted(words, key=lambda w: (w[0][1], w[0][0])))
+    match = CAPTION.match(text)
+    return bool(match and match.group(1).lower() in ("table", "tab.", "표"))
+
+
 def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> list:
     """The words of a region in reading order, as groups: a recursive cut of the page. A region is
     split at the gap between two columns of running text, and the columns are read from left to
@@ -352,9 +369,18 @@ def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> l
     out = []
     for index, (ws, g, parts) in enumerate(groups):
         preceding = groups[index - 1][0] if index else []
-        caption = CAPTION.match(" ".join(t for b, t in sorted(preceding, key=lambda w: (w[0][1], w[0][0]))))
-        captioned = (caption and caption.group(1).lower() in ("table", "tab.", "표")
+        captioned = (_table_caption(preceding)
                      and min(b[1] for b, _ in ws) - max(b[3] for b, _ in preceding) <= 3 * TABLE_GAP * h)
+        following = groups[index + 1][0] if index + 1 < len(groups) else []
+        if (_table_caption(following)
+                and min(b[1] for b, _ in following) - max(b[3] for b, _ in ws) <= 3 * TABLE_GAP * h):
+            # A caption followed by another table belongs to that table.
+            after = [w for group in groups[index + 2:] for w in group[0]]
+            line_tops = sorted({round(b[1]) for b, _ in after})[:3]
+            next_table = (after and min(b[1] for b, _ in after) - max(b[3] for b, _ in following) <= 3 * TABLE_GAP * h
+                          and sum(len(_cell_spans([b for b, _ in after if round(b[1]) == top], h)) >= 2
+                                  for top in line_tops) >= 2)
+            captioned = captioned or not next_table
         paired = g and all(any(b[2] <= g[0] for b, _ in part)
                            and any(b[0] >= g[1] for b, _ in part) for part in parts)
         short = all(len({round(b[1]) for b, _ in part}) <= TEXT_LINES for part in parts)
@@ -725,48 +751,59 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
                     if texts.get(j, "").rstrip().endswith((".", ":")):
                         break
 
-        # Wrapped headings can end farther from the data than ordinary lines do.
-        # Require a caption and alignment with at least two columns of the first data row.
+        def next_table(b: tuple) -> bool:
+            """A caption under a table with table rows right under it introduces the next table."""
+            after = [r for r in rows if r[1][1] >= b[3]][:3]
+            return (bool(after) and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h
+                    and sum(1 for j, _ in after if j in numeric) >= 2)
+
+        # Wrapped headings occupy the data columns, regardless of text alignment.
+        # A caption at either end identifies the table.
         words_by_row: dict = {}
         for word in doc.words:
             if word.page == p:
                 words_by_row.setdefault(word.row, []).append(word.box)
 
-        def cell_starts(row):
-            boxes = sorted(words_by_row.get(row, []))
-            return [b[0] for n, b in enumerate(boxes)
-                    if n == 0 or b[0] - boxes[n - 1][2] >= CELL_GAP * h]
-
         headings = set()
         for k, (i, b) in enumerate(rows):
             if i not in numeric or not k or rows[k - 1][0] in numeric:
                 continue
-            anchors = cell_starts(i)
-            if len(anchors) < 2:
+            spans = _cell_spans(words_by_row.get(i, []), h)
+            if len(spans) < 2:
                 continue
-            candidates, edge = [], b[1]
+            edges = [float("-inf")] + [(a[1] + c[0]) / 2 for a, c in zip(spans, spans[1:])] + [float("inf")]
+            candidates, matched, edge, captioned = [], set(), b[1], False
             for j, above in reversed(rows[:k]):
                 if edge - above[3] > 3 * TABLE_GAP * h or j in numeric:
                     break
                 if j in captions:
-                    matched = set()
-                    aligned = bool(candidates)
-                    for row in candidates:
-                        for start in cell_starts(row):
-                            near = {a for a in anchors if abs(start - a) <= h}
-                            aligned = aligned and bool(near)
-                            matched.update(near)
-                    if aligned and len(matched) >= 2:
-                        headings.update(candidates)
+                    captioned = True
                     break
-                candidates.append(j)
-                edge = above[1]
-
-        def next_table(b: tuple) -> bool:
-            """A caption under a table with table rows right under it introduces the next table."""
-            after = [r for r in rows if r[1][1] >= b[3]][:3]   # two rows of numbers: one is a note ("25 runs
-            return (bool(after) and after[0][1][1] - b[3] <= 3 * TABLE_GAP * h  # at 50 percent load")
-                    and sum(1 for j, _ in after if j in numeric) >= 2)
+                occupied = set()
+                for left, right in _cell_spans(words_by_row.get(j, []), h):
+                    columns = {n for n in range(len(spans)) if edges[n] - h <= left and right <= edges[n + 1] + h}
+                    if len(columns) != 1:
+                        break
+                    occupied.update(columns)
+                else:
+                    candidates.append(j)
+                    matched.update(occupied)
+                    edge = above[1]
+                    continue
+                break
+            if not captioned:
+                edge = b[3]
+                for j, below in rows[k + 1:]:
+                    if below[1] - edge > 3 * TABLE_GAP * h:
+                        break
+                    if j in captions:
+                        captioned = not next_table(below)
+                        break
+                    if j not in numeric:
+                        break
+                    edge = max(edge, below[3])
+            if captioned and len(matched) >= 2:
+                headings.update(candidates)
         for up in (True, False):
             edge = y0 if up else y1
             run = []                               # the rows of the table past the crop, nearest first
