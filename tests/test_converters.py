@@ -18,8 +18,9 @@ def test_compact_word_table_keeps_caption_condition_and_complete_action(tmp_path
     data = Path(__file__).parent / "data"
     result = v.compare(str(data / "compact-word-table-before.docx"),
                        str(data / "compact-word-table-after.docx"), tmp_path)
+    assert [(c.kind, v.text(result.a, c.a), v.text(result.b, c.b)) for c in result.changes] == [
+        ("replaced", "Remove", "Retain")]
     assert len(result.places) == 1
-    assert [(v.text(result.a, c.a), v.text(result.b, c.b)) for c in result.changes] == [("Remove", "Retain")]
     place = result.places[0]
     for side, doc in (("a", result.a), ("b", result.b)):
         boxes = place.regions[side] + [(p, box) for p, _, box in place.context.get(side, [])]

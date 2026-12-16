@@ -240,6 +240,9 @@ Place numbers, borders and the before and after labels are dark grey.
    into the next column or onto the next page is no change. A move whose words all have the same text, page and
    place on both pages is not reported: only the reading order changed (a footnote beside text that
    flows into the next column).
+   Compact tables can occupy one band. A caption on its own row, repeated column starts, and clear gaps identify their cells.
+   The caption can be short and can sit above or below the table.
+   These cells stay separate when a word wraps onto another line.
 3. Hyphenated words at a line end are joined. In a row of several numbers (a table row), a number
    carries its rough place, so that of three equal cells the one that went is marked. In running text,
    this would make each reflow a change, so it applies only to table rows. A row with one number next
@@ -305,9 +308,23 @@ python -m pytest
 The tests never skip. They need poppler, Pillow, LibreOffice, and Ghostscript.
 The tests also use `pdfimages`, which comes with poppler.
 
+To run the complete suite in an isolated Linux container, use Docker from the repository folder:
+
+```sh
+docker build -f tests/Dockerfile -t visdiff-tests .
+docker run --rm --network none visdiff-tests
+```
+
+The container includes the document converters and Korean fonts. It needs no GitHub connection.
+The [verification record](docs/verification.md) describes the tested environments, failure controls, and rendered review.
+
 - `tests/test_converters.py` converts every supported source format with real converters.
   It checks source preservation, separate outputs, revision inputs, and clear conversion failures.
   A compact Word table checks that both crops retain the caption, condition, and complete action.
+- `tests/test_compact_tables.py` uses fixed renderings that previously reported false word movements after wrapping changed.
+  These tests fail when compact cell separation is disabled.
+  `tests/test_compact_table_controls.py` checks complete trailing cells and preserves the order of nearby prose.
+  Short captions and captions below the table must preserve real edits without reporting unchanged words as moved.
 - `tests/test_report_text.py` extracts Korean claims and long claims from the report.
   It fails if a claim word is missing, repeated, or out of order.
 - `tests/test_output_safety.py` checks input protection, unrelated output files, and distinct report names.

@@ -20,6 +20,7 @@ The reasons for each rule are in README.md, in the section "How it works".
 from __future__ import annotations
 
 import argparse
+import bisect
 import difflib
 import functools
 import hashlib
@@ -448,9 +449,102 @@ def _cell_spans(boxes: list, h: float) -> list:
 
 
 def _table_caption(words: list) -> bool:
-    text = " ".join(t for b, t in sorted(words, key=lambda w: (w[0][1], w[0][0])))
+    if not words:
+        return False
+    top = min(b[1] for b, _ in words)
+    heights = sorted(b[3] - b[1] for b, _ in words)
+    # Different fonts on one line can have different top coordinates.
+    first_line = [w for w in words if w[0][1] - top < LINE_TOL * heights[len(heights) // 2]]
+    text = " ".join(t for b, t in sorted(first_line, key=lambda w: w[0][0]))
     match = CAPTION.match(text)
     return bool(match and match.group(1).lower() in ("table", "tab.", "표"))
+
+
+def _compact_cells(words: list, h: float, depth: int, cells: dict):
+    """Keep compact table cells separate when wrapping changes the row order.
+
+    Require a caption on its own row, repeated column starts, and clear column gaps.
+    Ordinary table and prose cuts keep their existing order.
+    """
+    def boundaries_for(body, starts):
+        boundaries = []
+        for start in starts[1:]:
+            left = [b for b, _ in body if b[0] < start - h / 2]
+            right = [b for b, _ in body if b[0] >= start - h / 2]
+            if not left or not right:
+                return None
+            end, begin = max(b[2] for b in left), min(b[0] for b in right)
+            if end >= begin:
+                return None
+            boundaries.append((end + begin) / 2)
+        return boundaries
+
+    rows = []
+    for word in sorted(words, key=lambda w: (w[0][1], w[0][0])):
+        if rows and abs(word[0][1] - rows[-1][0][0][1]) < LINE_TOL * h:
+            rows[-1].append(word)
+        else:
+            rows.append([word])
+    candidates = []
+    for caption_index, caption in enumerate(rows):
+        if not _table_caption(caption):
+            continue
+        for direction in (1, -1):
+            region = []
+            edge = max(b[3] for b, _ in caption) if direction == 1 else min(b[1] for b, _ in caption)
+            indices = range(caption_index + direction, len(rows) if direction == 1 else -1, direction)
+            for index in indices:
+                row = rows[index]
+                top, bottom = min(b[1] for b, _ in row), max(b[3] for b, _ in row)
+                gap = top - edge if direction == 1 else edge - bottom
+                if gap >= BAND_GAP * h or _table_caption(row):
+                    break
+                edge = bottom if direction == 1 else top
+                region.append(row)
+            if direction == -1:
+                region.reverse()
+            candidates.append((caption, region))
+    for caption, region in candidates:
+        evidence = []
+        for index, row in enumerate(region):
+            spans = _cell_spans([b for b, _ in row], h)
+            if len(spans) >= 2:
+                evidence.append((index, [a for a, b in spans]))
+        for first, starts in evidence:
+            matching = [index for index, other in evidence if index >= first and len(other) == len(starts)
+                        and all(abs(a - b) <= h for a, b in zip(starts, other))]
+            if len(matching) < 2:
+                continue
+            caption_spans = _cell_spans([b for b, _ in caption], h)
+            if len(caption_spans) != 1 or abs(caption_spans[0][0] - starts[0]) > h:
+                continue
+            last = max(matching)
+            while last + 1 < len(region):
+                extended = [w for row in region[first:last + 2] for w in row]
+                if boundaries_for(extended, starts) is None:
+                    break
+                last += 1
+            body = [w for row in region[first:last + 1] for w in row]
+            if max(b[3] for b, _ in body) - min(b[1] for b, _ in body) > 8 * h:
+                break
+            boundaries = boundaries_for(body, starts)
+            if boundaries is None:
+                continue
+            ids = {id(w) for w in body}
+            if any(key in cells for key in ids):
+                continue
+            first_y = min(b[1] for b, _ in body)
+            before = [w for w in words if id(w) not in ids and w[0][1] < first_y]
+            after = [w for w in words if id(w) not in ids and w[0][1] >= first_y]
+            cid = len(set(cells.values())) + 1
+            cells.update((id(w), cid) for w in body)
+            groups = _cuts(before, h, depth + 1, cells) if before else []
+            groups += [[w for w in body if bisect.bisect(boundaries, (w[0][0] + w[0][2]) / 2) == column]
+                       for column in range(len(boundaries) + 1)]
+            if after:
+                groups += _cuts(after, h, depth + 1, cells)
+            return groups
+    return None
 
 
 def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> list:
@@ -468,6 +562,9 @@ def _cuts(words: list, h: float, depth: int = 0, cells: dict | None = None) -> l
         mid = (gap[0] + gap[1]) / 2
         return (_cuts([w for w in words if (w[0][0] + w[0][2]) / 2 < mid], h, depth + 1, cells)
                 + _cuts([w for w in words if (w[0][0] + w[0][2]) / 2 >= mid], h, depth + 1, cells))
+    compact = _compact_cells(words, h, depth, cells)
+    if compact is not None:
+        return compact
     bands = _bands(words, h)
     if len(bands) == 1:
         return [words]
