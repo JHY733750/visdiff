@@ -6,7 +6,7 @@ cannot show. It puts each change in one PDF report, as before-and-after crops of
 ![A report page: each place has a heading that says what the tool found, the marked before and after crops, and the agent's claim under them](examples/report-page.png)
 
 visdiff is a tool for people who write documents with an AI agent. The agent edits the document. The
-person then checks each change on the page, without reading the source or the diff.
+person can then check each change on the page, without reading the source or the diff.
 
 - **Fixed code does the work.** The comparison, the marks, the crops and the layout use no AI. This
   keeps the AI usage of a review small.
@@ -21,20 +21,22 @@ person then checks each change on the page, without reading the source or the di
 
 | Input | Status |
 | --- | --- |
-| PDF (`.pdf`) | Supported. |
-| Word documents (`.docx`, `.doc`, `.odt`, `.rtf`) | Planned. LibreOffice will convert each file to PDF first. |
-| Slides (`.pptx`, `.ppt`, `.odp`) | Planned. LibreOffice will convert each file to PDF first. |
-| PostScript (`.eps`, `.ps`) | Planned. Ghostscript will convert each file to PDF first. |
+| PDF (`.pdf`) | Supported directly. |
+| Word documents (`.docx`, `.doc`, `.odt`, `.rtf`) | Supported through LibreOffice. |
+| Slides (`.pptx`, `.ppt`, `.odp`) | Supported through LibreOffice. |
+| PostScript (`.eps`, `.ps`) | Supported through Ghostscript. |
 
-A converted file looks as LibreOffice shows it, not as Microsoft Office shows it. Both versions go
-through the same converter, so the comparison is fair, but the page breaks can be different from Word.
+A converted file looks as its converter renders it. Fonts, page breaks, and slide layout may differ
+from the editing program. The report shows each source name, time, and hash. For converted files, it
+also shows the converter and rendered PDF hash.
+Standalone images and Hangul word processor files (`.hwp`, `.hwpx`) are not supported.
 
 ## What it reads
 
 - It reads two-column layouts, Roman and Arabic page numbers, running heads and tables.
 - Text that only flowed to another column or page is not reported as a change. A paragraph that moved
   is one move, not a removal and an addition.
-- It works with Korean (Hangul) and other scripts that poppler can extract.
+- It reads Korean text and other scripts that poppler can extract from a supported file.
 - A report is not written until each place has a line: a reason, or `unknown`.
 
 ## Install
@@ -44,6 +46,8 @@ visdiff is one Python file. It needs:
 - Python 3.10 or later, with Pillow (`pip install -r requirements.txt`);
 - poppler: `pdfinfo`, `pdftotext`, `pdftoppm` and `pdftohtml` (macOS: `brew install poppler`;
   Debian and Ubuntu: `apt install poppler-utils`);
+- LibreOffice (`soffice` or `libreoffice`), to compare Word documents and slides;
+- Ghostscript (`gs`), to compare PostScript files;
 - git, for the `REV:PATH` form of an input;
 - `open` (macOS) or `xdg-open` (Linux), for `--open`.
 
@@ -54,8 +58,9 @@ pip install -r requirements.txt
 ln -s "$PWD/visdiff" ~/.local/bin/visdiff     # any folder on PATH; the link is followed back here
 ```
 
-The tool finds each program on PATH, and then in `/opt/homebrew/bin` and `/usr/local/bin`. A process
-that an editor starts can have only the system folders on PATH.
+The tool finds each program on PATH, and then in `/opt/homebrew/bin` and `/usr/local/bin`. It also
+checks the standard macOS application path for LibreOffice. A process that an editor starts can have
+only the system folders on PATH.
 
 Labels in the report use Apple SD Gothic Neo (macOS) or Noto Sans CJK (Linux), so that Korean file names
 can be drawn. Without either font, Pillow's default font is used, and file names are written in ASCII.
@@ -69,7 +74,7 @@ visdiff examples/before.pdf examples/after.pdf                               # 1
 visdiff examples/before.pdf examples/after.pdf --explain examples/why.txt --open   # 2: writes the report
 ```
 
-1. The first run prints the numbered places. It writes no report and exits with status 2.
+1. For this example, the first run prints the numbered places. It writes no report and exits with status 2.
 2. Write one line per place into a text file, and run again with `--explain FILE`.
 
 ```text
@@ -81,8 +86,10 @@ visdiff examples/before.pdf examples/after.pdf --explain examples/why.txt --open
 
 Every place needs a line, also a place where the words only moved. Write `unknown` when you do not
 know why a change was made. The report then says "Reason unknown" for that place. The place numbers
-stay the same while the two PDFs stay the same. A missing line, a malformed line or a place given
-twice stops the run: visdiff names the problem, writes no report, and exits with status 2.
+stay the same while the rendered inputs stay the same. Keep converter versions and fonts unchanged
+between both runs. A missing line, a malformed line or a place given
+twice, or a line for a place that does not exist, stops the run. visdiff names the problem, writes no
+report, and exits with status 2.
 
 Each input is a file path or `REV:PATH`, a file at a git revision. The path is relative to the current
 folder:
@@ -93,22 +100,45 @@ visdiff HEAD~1:paper/main.pdf paper/main.pdf --explain why.txt
 
 A build overwrites its PDF. To keep a "before" side, copy the file before the edit, or commit it.
 
+## Workflow for document edits
+
+- Keep the version from before the editing request. A finished build can overwrite the old file.
+- When the requested edit is complete, compare that saved version with the revised document. Run
+  visdiff once to get the place list. Give every place a reason or `unknown`, then run it again to
+  make the report. The agent running visdiff may ask the editing agent for a reason, but must not guess.
+- If either input changes, print the place list again and write new reasons. Save each review round
+  to a separate report file with `-o FILE.pdf`.
+- Give the person the revised document, the report path, and a short explanation of what changed.
+  Point out any places marked `unknown` and any changes the tool cannot compare.
+- The person checks the marked pages and the agent's claims in the report. A generated report does
+  not mean that a person has checked it.
+- If the person requests a correction, compare the next revision with the version they last saw.
+  Keep both versions available until that review is complete.
+
+If there are no reported places, visdiff can still write a report for changed page count or other
+unmarked differences. Byte-identical inputs produce no report. Read the printed result before
+promising a report path.
+
 | Option | Effect |
 | --- | --- |
-| `--explain FILE` | **Required when the PDFs differ.** One line per place (`PLACE: reason` or `PLACE: unknown`). The report shows it as the agent's claim under the evidence. |
+| `--explain FILE` | One line per reported place (`PLACE: reason` or `PLACE: unknown`). The report shows it as the agent's claim under the evidence. `--note` can supply a line instead. |
 | `--note PLACE TEXT` | The same for one place. |
 | `-o FILE.pdf` | Write the report to `FILE.pdf`. A path that does not end in `.pdf` is a folder, and the report is `visdiff.pdf` in it. Without `-o`, a new file is made in the temporary folder, and its path is printed. |
 | `--open` | Open the report in the default viewer. |
 | `--box LABEL BPAGE:x0,y0,x1,y1 APAGE:x0,y0,x1,y1` | Mark a known change by hand, for a drawing that has no change in its words. Points from the top left corner of the page, pages from 1, as `pdftotext -bbox` gives them. A box is a place, but not a change for the exit status. |
 | `--version` | Print the versions of visdiff, poppler and Pillow. |
 
-Exit status: `0` no change; `1` changes, and a report was written; `2` error. An error is a missing or
-incomplete file, a missing program, no `--explain` for PDFs that differ, or a place without a line. Identical files give "the inputs are identical", exit status 0 and no report.
+Exit status: `0` no detected change; `1` detected changes, and a report was written; `2` error. An
+error is a missing or incomplete file, a missing program, or a reported place without a reason or
+`unknown`. Identical files give "the inputs are identical", exit status 0 and no report.
 
 ## The report
 
-The report is one PDF for the person who checks the changes. Its pages are images, 2800 × 1980 px at
-200 px per inch:
+The report is one PDF for the person who checks the changes. Its page images are 2800 × 1980 pixels at
+200 pixels per inch.
+
+The report's headings, labels, and agent claims have a searchable text layer. The source document
+crops remain images, so their words are not searchable through that layer.
 
 1. **The summary page.** The two files (name, time, page count, hash), the number of places of each
    kind, where the claims come from and how many are unknown, the key to the marks, and an index. Each
@@ -191,8 +221,9 @@ Place numbers, borders and the before and after labels are dark grey.
 
 ## How it works
 
-1. `pdftotext -bbox-layout` gives each word with its box. `pdfinfo` checks each file. A file without
-   `%%EOF` at its end is a build that is still writing it.
+1. LibreOffice or Ghostscript converts supported source files to PDF when needed.
+   `pdftotext -bbox-layout` gives each word with its box. `pdfinfo` checks each PDF. A PDF without `%%EOF` at
+   its end may still be writing.
 2. **Reading order.** Each page is cut recursively, at the level of words. A region is split at the
    gap between two columns of running text, and the columns are read from left to right. Such a gap
    is a strip at least 0.6 word heights wide with no word in it, and it counts only when lines before
@@ -271,7 +302,16 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The tests never skip. They need poppler and Pillow, and the tests also use `pdfimages`.
+The tests never skip. They need poppler, Pillow, LibreOffice, and Ghostscript.
+The tests also use `pdfimages`, which comes with poppler.
+
+- `tests/test_converters.py` converts every supported source format with real converters.
+  It checks source preservation, separate outputs, revision inputs, and clear conversion failures.
+  A compact Word table checks that both crops retain the caption, condition, and complete action.
+- `tests/test_report_text.py` extracts Korean claims and long claims from the report.
+  It fails if a claim word is missing, repeated, or out of order.
+- `tests/test_output_safety.py` checks input protection, unrelated output files, and distinct report names.
+  `tests/test_workflow.py` rejects reasons for places that do not exist.
 
 - `tests/test_synthetic.py` writes small PDFs with `tests/pdfgen.py`, each with one planted change, and
   checks the kind and the place of the result. Each rule was switched off in turn, and its test failed:

@@ -27,12 +27,15 @@ import html
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
+import uuid
+import zipfile
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -44,7 +47,7 @@ import zlib
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-VERSION = "0.3"
+VERSION = "0.4"
 
 # Lengths are fractions of the median word height on the page, so that one rule fits a large-format
 # page (words 33 pt high) and an A4 page of body text (11 pt).
@@ -129,6 +132,8 @@ class Doc:
     images: list = field(default_factory=list)     # (page, box, hash, file)
     table_rows: set = field(default_factory=set)   # row indices of rows that are table rows
     cells: dict = field(default_factory=dict)      # row index -> (page, cell number): the lines of one table row
+    conversion: str = ""                         # renderer and source format, when converted
+    pdf_sha: str = ""                            # rendered PDF hash; sha identifies the source bytes
 
     def label(self, p: int) -> str:
         lab = self.labels.get(p)
@@ -210,6 +215,120 @@ def versions() -> str:
 # ---------------------------------------------------------------------------------------------
 # 1-2 resolve and check the inputs
 
+OFFICE_FORMATS = {".docx", ".doc", ".odt", ".rtf", ".pptx", ".ppt", ".odp"}
+POSTSCRIPT_FORMATS = {".eps", ".ps"}
+INPUT_FORMATS = {".pdf"} | OFFICE_FORMATS | POSTSCRIPT_FORMATS
+CONVERSION_TIMEOUT = 120
+
+
+def _convert_run(cmd: list, name: str, timeout: float = CONVERSION_TIMEOUT) -> str:
+    """Run a converter without a terminal, and stop its process group on timeout."""
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, errors="replace",
+                                start_new_session=os.name == "posix")
+    except OSError as e:
+        raise Fail(f"{name}: cannot start the converter ({e})") from e
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
+        proc.communicate()
+        raise Fail(f"{name}: conversion timed out after {timeout:g} seconds") from None
+    if proc.returncode:
+        detail = (err.strip() or out.strip() or f"exit status {proc.returncode}")[-1000:]
+        raise Fail(f"{name}: conversion failed ({detail})")
+    return (out + "\n" + err).strip()
+
+
+def _office_program() -> str:
+    for program in ("soffice", "libreoffice"):
+        path = find(program)
+        if path:
+            return path
+    mac = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+    if mac.is_file():
+        return str(mac)
+    raise Fail("LibreOffice is required for Word documents and slides. Install LibreOffice, then run again.")
+
+
+def _source_format(name: str, path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix not in INPUT_FORMATS:
+        if not suffix:
+            with path.open("rb") as stream:
+                if b"%PDF-" in stream.read(1024):
+                    return ".pdf"
+        raise Fail(f"{name}: unsupported input format '{suffix or '(none)'}'. "
+                   "Use PDF, Word documents, slides, or PostScript.")
+    if suffix == ".pdf":
+        return suffix
+    data = path.read_bytes()
+    valid = bool(data)
+    if suffix in {".docx", ".pptx", ".odt", ".odp"}:
+        required = {".docx": "word/document.xml", ".pptx": "ppt/presentation.xml",
+                    ".odt": "content.xml", ".odp": "content.xml"}[suffix]
+        try:
+            with zipfile.ZipFile(path) as archive:
+                valid = required in archive.namelist() and archive.testzip() is None
+        except (OSError, zipfile.BadZipFile, RuntimeError):
+            valid = False
+    elif suffix in {".doc", ".ppt"}:
+        valid = data.startswith(bytes.fromhex("d0cf11e0a1b11ae1"))
+    elif suffix == ".rtf":
+        valid = data.lstrip().startswith(b"{\\rtf")
+    elif suffix in POSTSCRIPT_FORMATS:
+        valid = data.startswith(b"%!")
+    if not valid:
+        raise Fail(f"{name}: invalid or damaged {suffix} file")
+    return suffix
+
+
+def prepare(name: str, tmp: Path) -> Doc:
+    """Freeze source bytes before conversion. Each input gets its own output and user profile."""
+    folder = Path(tempfile.mkdtemp(prefix="input-", dir=tmp)).resolve()
+    original, when = resolve(name, folder)
+    suffix = _source_format(name, original)
+    source = folder / f"source{suffix}"
+    shutil.copy2(original, source)
+    if suffix == ".pdf":
+        return check(name, source, when)
+    output = folder / "output"
+    output.mkdir()
+    rendered = output / "source.pdf"
+    if suffix in OFFICE_FORMATS:
+        program = _office_program()
+        version = _convert_run([program, "--version"], name, 15).splitlines()
+        if not version:
+            raise Fail(f"{name}: LibreOffice returned no version information")
+        profile = (folder / "profile").as_uri()
+        _convert_run([program, f"-env:UserInstallation={profile}", "--headless", "--nologo",
+                      "--nodefault", "--norestore", "--convert-to", "pdf", "--outdir", str(output),
+                      str(source)], name, CONVERSION_TIMEOUT)
+        conversion = f"{version[0]}; converted from {suffix}. Fonts and page layout can change."
+    else:
+        program = find("gs")
+        if not program:
+            raise Fail("Ghostscript is required for PostScript. Install Ghostscript, then run again.")
+        version = _convert_run([program, "--version"], name, 15).splitlines()
+        if not version:
+            raise Fail(f"{name}: Ghostscript returned no version information")
+        cmd = [program, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dAutoRotatePages=/None"]
+        if suffix == ".eps":
+            cmd.append("-dEPSCrop")
+        _convert_run(cmd + [f"-sOutputFile={rendered}", str(source)], name, CONVERSION_TIMEOUT)
+        conversion = f"Ghostscript {version[0]}; converted from {suffix}. Fonts and page layout can change."
+    if not rendered.is_file() or not rendered.stat().st_size:
+        raise Fail(f"{name}: conversion produced no PDF. The file can be damaged or password protected.")
+    return check(name, rendered, when, source=source, conversion=conversion)
+
+
 def resolve(side: str, tmp: Path) -> tuple:
     """A file path, or REV:PATH read with git into a temporary file. Returns (path, time or None)."""
     if Path(side).is_file():
@@ -226,7 +345,7 @@ def resolve(side: str, tmp: Path) -> tuple:
     raise Fail(f"{side}: no such file")
 
 
-def check(name: str, path: Path, t: str | None) -> Doc:
+def check(name: str, path: Path, t: str | None, source: Path | None = None, conversion: str = "") -> Doc:
     r = subprocess.run([need("pdfinfo"), str(path)], capture_output=True, text=True, errors="replace")
     m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
     if r.returncode or not m:
@@ -235,8 +354,10 @@ def check(name: str, path: Path, t: str | None) -> Doc:
     # pdfinfo repairs a file that a build is still writing; a complete PDF ends with %%EOF
     if b"%%EOF" not in data[-1024:]:
         raise Fail(f"{name}: not a complete PDF (no %%EOF at the end; is a build still writing it?)")
-    when = t or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
-    return Doc(name, path, hashlib.sha256(data).hexdigest(), when, int(m.group(1)))
+    source = source or path
+    when = t or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(source.stat().st_mtime))
+    return Doc(name, path, hashlib.sha256(source.read_bytes()).hexdigest(), when, int(m.group(1)),
+               conversion=conversion, pdf_sha=hashlib.sha256(data).hexdigest())
 
 
 # ---------------------------------------------------------------------------------------------
@@ -631,7 +752,7 @@ def classify(A: Doc, B: Doc, counts: Counter) -> list:
 
 def images(doc: Doc, tmp: Path) -> None:
     """Embedded images, each with its page, box and content hash, from pdftohtml -xml."""
-    out = tmp / f"img_{doc.sha[:12]}"
+    out = Path(tempfile.mkdtemp(prefix="images-", dir=tmp))
     out.mkdir(exist_ok=True)
     run(["pdftohtml", "-xml", "-zoom", "1", "-q", "-nodrm", str(doc.path), str(out / "p")], doc.name)
     xml = (out / "p.xml").read_text(errors="replace")
@@ -716,6 +837,40 @@ def _row_texts(doc: Doc) -> dict:
     return doc.row_texts
 
 
+def _compact_table(doc: Doc, p: int, rows: list, y0: float, y1: float) -> bool:
+    """Recognize captioned compact tables whose body text closes the column gap.
+
+    Two rows must retain separate cells at the same column starts. This affects context only.
+    """
+    h = doc.h(p)
+    texts = _row_texts(doc)
+    captions = [(i, b) for i, b in rows if b[3] <= y0 and y0 - b[3] <= TABLE_REACH * h
+                and (m := CAPTION.match(texts.get(i, "")))
+                and m.group(1).lower() in ("table", "tab.", "표")]
+    if not captions:
+        return False
+    _, caption = captions[-1]
+    candidates = [(i, b) for i, b in rows if caption[3] <= b[1] < y1]
+    edge, spans = caption[3], []
+    words = {}
+    for word in doc.words:
+        if word.page == p:
+            words.setdefault(word.row, []).append(word.box)
+    for i, b in candidates:
+        if b[1] - edge > 3 * TABLE_GAP * h:
+            return False
+        edge = max(edge, b[3])
+        cells = _cell_spans(words.get(i, []), h)
+        if len(cells) < 2:
+            continue
+        starts = [left for left, _ in cells]
+        if any(len(old) == len(starts) and all(abs(a - b) <= h for a, b in zip(old, starts))
+               for old in spans):
+            return True
+        spans.append(starts)
+    return False
+
+
 def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
     """(crop, context crops). The crop is in whole rows, as wide as its rows, so that no line is cut. The crop of
     a table row also takes the rows near it, across small gaps, and as wide as they are: the column
@@ -743,7 +898,7 @@ def _grow(doc: Doc, p: int, box: tuple, table: bool) -> tuple:
     W, H = doc.sizes[p]
     pad = 0.15 * h
     context = []
-    if table:
+    if table or _compact_table(doc, p, rows, y0, y1):
         texts = _row_texts(doc)
         # the rows of the table: rows of several numbers, and rows in cells ("Supply  112")
         number_rows = {wd.row for wd in doc.words if wd.bucket is not None}
@@ -937,11 +1092,9 @@ def _in_place(A: Doc, B: Doc, c: Change) -> bool:
 
 
 def compare(before: str, after: str, tmp: Path, boxes: list = ()) -> Result:
-    pa, ta = resolve(before, tmp)
-    pb, tb = resolve(after, tmp)
-    A, B = check(before, pa, ta), check(after, pb, tb)
+    A, B = prepare(before, tmp), prepare(after, tmp)
     res = Result(A, B, versions=versions())
-    if A.sha == B.sha:
+    if A.sha == B.sha and A.conversion == B.conversion:
         res.identical = True
         return res
     ca, cb = Counter(), Counter()
@@ -960,10 +1113,16 @@ def compare(before: str, after: str, tmp: Path, boxes: list = ()) -> Result:
 
 
 def _box_arg(s: str, doc: Doc) -> tuple:
-    m = re.fullmatch(r"(\d+):([\d.]+),([\d.]+),([\d.]+),([\d.]+)", s)
+    number = r"(\d+(?:\.\d+)?|\.\d+)"
+    m = re.fullmatch(r"(\d+):" + ",".join([number] * 4), s)
     if not m or not 1 <= int(m.group(1)) <= len(doc.sizes):
         raise Fail(f"--box {s}: expected PAGE:x0,y0,x1,y1 in points from the top left, page 1 to {len(doc.sizes)}")
-    return (int(m.group(1)) - 1, tuple(float(v) for v in m.group(2, 3, 4, 5)))
+    page = int(m.group(1)) - 1
+    box = tuple(float(v) for v in m.group(2, 3, 4, 5))
+    width, height = doc.sizes[page]
+    if not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height):
+        raise Fail(f"--box {s}: the box must have positive width and height and stay inside the page.")
+    return page, box
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1136,7 +1295,13 @@ def _stack(ims: list) -> Image.Image:
 
 def _fit(im: Image.Image, s: float) -> Image.Image:
     # a box filter: for a reduction it is as sharp as Lanczos on text, and several times faster
-    return im if s >= 0.999 else im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.BOX)
+    if s >= 0.999:
+        return im
+    resized = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.BOX)
+    if "report_text" in im.info:
+        resized.info["report_text"] = [(x * s, y * s, size * s, value, width * s)
+                                       for x, y, size, value, width in im.info["report_text"]]
+    return resized
 
 
 def _skipped(width: int) -> Image.Image:
@@ -1265,6 +1430,9 @@ def report(res: Result, exps: dict | None = None) -> str:
     one reason per place, and does not need to open the report."""
     A, B = res.a, res.b
     lines = [f"{tag}\t{d.name}\t{d.npages} page{'s' if d.npages != 1 else ''}" for tag, d in (("before", A), ("after", B))]
+    for tag, doc in (("before", A), ("after", B)):
+        if getattr(doc, "conversion", ""):
+            lines.append(f"{tag} conversion\t{doc.conversion}\trendered PDF SHA-256 {doc.pdf_sha}")
     if res.identical:
         return "\n".join(lines + ["the inputs are identical"]) + "\n"
     if A.npages != B.npages:
@@ -1631,6 +1799,8 @@ def _tw(s: str, size: int) -> float:
 def _tdraw(d: ImageDraw.ImageDraw, x: float, y: float, s: str, size: int, fill, bold: bool = False) -> float:
     """Draw s with its top at y; returns the x after it."""
     base = y + round(size * 1.02)
+    im = d._image
+    im.info.setdefault("report_text", []).append((x, y, size, s, _tw(s, size)))
     for t, f in _runs(s, size):
         d.text((x, base), t, font=f, fill=fill, anchor="ls", stroke_width=1 if bold else 0, stroke_fill=fill)
         x += f.getlength(t)
@@ -1685,7 +1855,7 @@ class Column:
         self.y += after
 
     def plain(self, s: str, style: str = "plain", **kw) -> None:
-        self.text([(w, style) for w in s.split(" ") if w], **kw)
+        self.text([(w, style) for w in s.split()], **kw)
 
     def badge(self, label: str, color) -> None:
         self.ops.append(("badge", self.y, label, color))
@@ -1709,6 +1879,7 @@ class Column:
                 if y + lh > max_h - (lh if self.y > max_h else 0):
                     cut = True
                     continue
+                text_start = len(im.info.get("report_text", []))
                 for x, w, st in line:
                     fg, bg, strike, bold = STYLES[st]
                     x += indent
@@ -1719,6 +1890,14 @@ class Column:
                     if strike:
                         ym = y + lh // 2
                         d.line([(x - 2, ym), (x + wl + 2, ym)], fill=fg, width=2)
+                # Store the whole visible line, including its spaces, for text readers.
+                if line:
+                    text_ops = im.info["report_text"]
+                    del text_ops[text_start:]
+                    last_x, last_word, _ = line[-1]
+                    text_ops.append((indent, y + (lh - size) // 2 - 2, size,
+                                     " ".join(word for _, word, _ in line),
+                                     last_x + _tw(last_word, size)))
         if cut:
             _tdraw(d, 0, h - 40, "… (the image shows the rest)", 24, STYLES["label"][0])
         return im
@@ -1739,13 +1918,22 @@ def _claim(ex: Explanation, width: int) -> Image.Image:
     else:
         col.plain("Agent's claim", "claimlab", size=28, after=4)
         col.plain(_disp(ex.why), "claim", size=30, after=0)
-    inner = col.render(CONTENT_H)
+    inner = col.render(col.y)
     out = Image.new("RGB", (width, inner.height + 40), (244, 244, 246))
     ImageDraw.Draw(out).rectangle([0, 0, 7, out.height], fill=(170, 80, 0) if ex.unknown else (150, 150, 160))
     out.paste(Image.new("RGB", inner.size, (244, 244, 246)), (32, 20))
     mask = inner.convert("L").point(lambda v: 255 if v < 250 else 0)
     out.paste(inner, (32, 20), mask)
+    _copy_report_text(out, inner, 32, 20)
     return out
+
+
+def _copy_report_text(dst: Image.Image, src: Image.Image, x: float, y: float,
+                      top: float = 0, bottom: float | None = None) -> None:
+    """Carry whole text lines through a paste or vertical crop."""
+    for tx, ty, size, value, width in src.info.get("report_text", []):
+        if ty >= top and (bottom is None or ty < bottom):
+            dst.info.setdefault("report_text", []).append((tx + x, ty - top + y, size, value, width))
 
 
 def _vstack(*ims: Image.Image, gap: int = 18) -> Image.Image:
@@ -1753,6 +1941,7 @@ def _vstack(*ims: Image.Image, gap: int = 18) -> Image.Image:
     y = 0
     for i in ims:
         out.paste(i, (0, y))
+        _copy_report_text(out, i, 0, y)
         y += i.height + gap
     return out
 
@@ -1782,6 +1971,7 @@ class Book:
         if self.page is None or im.height > self.room():
             self.new()
         self.page.paste(im, (MARGIN, self.y))
+        _copy_report_text(self.page, im, MARGIN, self.y)
         at = (len(self.pages) - 1, self.y)
         self.y += im.height + ROW_GAP // 2
         if rule:
@@ -1887,6 +2077,9 @@ def place_block(book: Book, pl: Place, res: Result, ex: Explanation, img: Image.
             part = Image.new("RGB", (crops.width, max(e - y for e, y in zip(ends, ys))), "white")
             for (x0, x1), y, e in zip(columns, ys, ends):
                 part.paste(crops.crop((x0, y, x1, e)), (x0, 0))
+                for tx, ty, size, value, width in crops.info.get("report_text", []):
+                    if x0 <= tx < x1 and y <= ty < e:
+                        part.info.setdefault("report_text", []).append((tx, ty - y, size, value, width))
             if first:
                 part = _vstack(hi, part)
             else:
@@ -1899,8 +2092,15 @@ def place_block(book: Book, pl: Place, res: Result, ex: Explanation, img: Image.
             put(part, False, round((40 if first else 32) * 1.42) + 4)
             ys, first = ends, False
         rest = _vstack(*tail)
-        for y0, y1 in _breaks(rest, CONTENT_H, CONTENT_H):
-            put(rest.crop((0, y0, rest.width, y1)), y1 >= rest.height, 0)
+        if rest.height <= book.room():
+            put(rest, True, 0)
+        else:
+            tail_limit = CONTENT_H - more_head.height - 18
+            for y0, y1 in _breaks(rest, tail_limit, tail_limit):
+                fragment = rest.crop((0, y0, rest.width, y1))
+                fragment.info.pop("report_text", None)
+                _copy_report_text(fragment, rest, 0, 0, y0, y1)
+                put(_vstack(more_head, fragment), y1 >= rest.height, round(32 * 1.42) + 4)
     book.place_page[pl.number] = pages[0]
     book.outline.append((f"Place {pl.number}: {ex.heading}", pages[0]))
 
@@ -1928,14 +2128,25 @@ def cover(book: Book, res: Result, exps: dict, source: str) -> int:
     _tdraw(d, MARGIN, y, "Document changes", 58, (20, 20, 20), bold=True)
     y += 92
     bw = (W - 40) // 2
+    disclosures = []
+    for doc in (A, B):
+        disclosure = Column(bw - 52)
+        if getattr(doc, "conversion", ""):
+            disclosure.plain(f"{doc.conversion} Rendered PDF SHA-256 {doc.pdf_sha}", size=22, after=0)
+        disclosures.append(disclosure)
+    box_height = 150 + max((c.y for c in disclosures), default=0)
     for k, (doc, name) in enumerate(((A, "Before"), (B, "After"))):
         x = MARGIN + k * (bw + 40)
-        d.rounded_rectangle([x, y, x + bw, y + 150], radius=14, outline=(190, 190, 190), width=3)
+        d.rounded_rectangle([x, y, x + bw, y + box_height], radius=14, outline=(190, 190, 190), width=3)
         _tdraw(d, x + 26, y + 16, name, 30, NEUTRAL, bold=True)
         _tdraw(d, x + 160, y + 18, _middle(ascii_if_no_font(doc.name), bw - 190, 28), 28, (30, 30, 30))
         _tdraw(d, x + 26, y + 84, f"{doc.npages} page{'s' if doc.npages != 1 else ''}  ·  {doc.time}  ·  "
                                   f"SHA-256 {doc.sha[:12]}", 24, (105, 105, 105))
-    y += 180
+        if disclosures[k].y:
+            detail = disclosures[k].render(disclosures[k].y)
+            book.page.paste(detail, (x + 26, y + 120))
+            _copy_report_text(book.page, detail, x + 26, y + 120)
+    y += box_height + 30
     cnt = Counter(e.verdict for e in exps.values())
     col = Column(W)
     if res.places:
@@ -1945,7 +2156,9 @@ def cover(book: Book, res: Result, exps: dict, source: str) -> int:
         col.plain("No change in the words or the embedded images.", "head", size=40, after=8)
     if A.npages != B.npages:
         col.plain(f"The page count changed: {A.npages} → {B.npages}.", "plain", size=30, after=8)
-    book.page.paste(col.render(CONTENT_H), (MARGIN, y))
+    rendered = col.render(CONTENT_H)
+    book.page.paste(rendered, (MARGIN, y))
+    _copy_report_text(book.page, rendered, MARGIN, y)
     y += col.y + 6
     unknown = sum(e.unknown for e in exps.values())
     given = len(exps) - unknown
@@ -1956,6 +2169,7 @@ def cover(book: Book, res: Result, exps: dict, source: str) -> int:
     hi = hint.render(CONTENT_H)
     d.rounded_rectangle([MARGIN, y, MARGIN + W, y + hi.height + 36], radius=12, fill=(244, 244, 246))
     book.page.paste(hi, (MARGIN + 30, y + 18), hi.convert("L").point(lambda v: 255 if v < 250 else 0))
+    _copy_report_text(book.page, hi, MARGIN + 30, y + 18)
     y += hi.height + 60
     x = MARGIN
     lw = 3
@@ -2087,6 +2301,13 @@ def write_pdf(pages: list, path: Path, title: str, links: list = (), outline: li
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
         parts = list(ex.map(_png_parts, pages))
     objs, kids = [b"", b""], []
+    chars = sorted({ch for page in pages for _, _, _, value, _ in page.info.get("report_text", [])
+                    for ch in value})
+    if len(chars) > 65534:
+        raise Fail("too many distinct characters in report text")
+    codes = {ch: i + 1 for i, ch in enumerate(chars)}
+    widths = {ch: max(1, round(_tw(ch, 100) * 10)) for ch in chars}
+    font_obj = 3 + 3 * len(pages)
 
     def page_obj(k):                               # each page is 3 objects: image, content, page
         return 5 + 3 * k
@@ -2104,13 +2325,47 @@ def write_pdf(pages: list, path: Path, title: str, links: list = (), outline: li
                     b"/BitsPerComponent %d /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 "
                     b"/BitsPerComponent %d /Columns %d >> /Length %d >>\nstream\n" % (w, h, space, bits, bits, w, len(data))
                     + data + b"\nendstream")
-        content = b"q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q" % (pw, ph)
+        content = bytearray(b"q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q\n" % (pw, ph))
+        for x, y, size, value, width in sorted(pages[k].info.get("report_text", []), key=lambda t: (t[1], t[0])):
+            if not value:
+                continue
+            fontsize = size * 72 / PAGE_DPI
+            encoded = b"".join(codes[ch].to_bytes(2, "big") for ch in value).hex().upper().encode()
+            measured = sum(widths[ch] for ch in value) * size / 1000
+            scale = 100 * width / measured if measured else 100
+            content += (b"BT /Ftext %.4f Tf 3 Tr %.4f Tz 1 0 0 1 %.4f %.4f Tm <%s> Tj ET\n"
+                        % (fontsize, scale, x * 72 / PAGE_DPI,
+                           ph - (y + round(size * 1.02)) * 72 / PAGE_DPI, encoded))
+        content = bytes(content)
         objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
         an = b" /Annots [" + b" ".join(annots[k]) + b"]" if k in annots else b""
-        objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << /Im0 %d 0 R >> >> "
-                    b"/Contents %d 0 R%s >>" % (pw, ph, len(objs) - 1, len(objs), an))
+        objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << /Im0 %d 0 R >> /Font << /Ftext %d 0 R >> >> "
+                    b"/Contents %d 0 R%s >>" % (pw, ph, len(objs) - 1, font_obj, len(objs), an))
         kids.append(len(objs))
         assert kids[-1] == page_obj(k)
+    # A Unicode map gives the invisible text the exact characters, independent of installed fonts.
+    cmap = [b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap",
+            b"/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+            b"/CMapName /ReportText def /CMapType 2 def",
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange"]
+    mappings = [(codes[ch], ch.encode("utf-16-be").hex().upper().encode()) for ch in chars]
+    for start in range(0, len(mappings), 100):
+        chunk = mappings[start:start + 100]
+        cmap.append(b"%d beginbfchar" % len(chunk))
+        cmap.extend(b"<%04X> <%s>" % pair for pair in chunk)
+        cmap.append(b"endbfchar")
+    cmap.append(b"endcmap CMapName currentdict /CMap defineresource pop end end")
+    cmap_data = b"\n".join(cmap)
+    objs.append(b"<< /Type /Font /Subtype /Type0 /BaseFont /ReportText /Encoding /Identity-H "
+                b"/DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>" % (font_obj + 1, font_obj + 2))
+    objs.append(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ReportText "
+                b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+                b"/DW 500 /W [1 [%s]] /CIDToGIDMap /Identity /FontDescriptor %d 0 R >>"
+                % (b" ".join(str(widths[ch]).encode() for ch in chars), font_obj + 3))
+    objs.append(b"<< /Length %d >>\nstream\n" % len(cmap_data) + cmap_data + b"\nendstream")
+    objs.append(b"<< /Type /FontDescriptor /FontName /ReportText /Flags 32 "
+                b"/FontBBox [0 -250 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 "
+                b"/CapHeight 700 /StemV 80 >>")
     catalog = b"<< /Type /Catalog /Pages 2 0 R"
     if outline:
         root = len(objs) + 1
@@ -2134,9 +2389,14 @@ def write_pdf(pages: list, path: Path, title: str, links: list = (), outline: li
     out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
     out += b"".join(b"%010d 00000 n \n" % off for off in offsets)
     out += b"trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, len(objs), xref)
-    tmp = path.with_name(path.name + ".part")
-    tmp.write_bytes(bytes(out))
-    tmp.replace(path)                              # a reader never sees a half-written file
+    fd, tmpname = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".part", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(out)
+        os.replace(tmpname, path)
+    finally:
+        if os.path.exists(tmpname):
+            os.unlink(tmpname)
 
 
 def write(res: Result, out: Path, tmp: Path, whys: dict | None = None, source: str = "the --explain file",
@@ -2144,9 +2404,6 @@ def write(res: Result, out: Path, tmp: Path, whys: dict | None = None, source: s
     """The report PDF: the summary page with the index and the first page overview, then each
     place in page order, then the other page overviews. No file for identical inputs."""
     path = out if out.suffix.lower() == ".pdf" else out / "visdiff.pdf"
-    if out.suffix.lower() != ".pdf" and out.is_dir():
-        for old in [*out.glob("overview-*.png"), *out.glob("place-*.png"), *out.glob("changes.txt")]:
-            old.unlink()                           # the files that visdiff 0.1 wrote into the folder
     if res.identical:
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2219,8 +2476,8 @@ def read_explanations(path: Path) -> dict:
 
 
 def main(argv: list | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="visdiff", description="Compare two built PDFs and explain what changed on the page, in one PDF.")
-    ap.add_argument("before", nargs="?", help="file path, or REV:PATH for a file at a git revision")
+    ap = argparse.ArgumentParser(prog="visdiff", description="Compare documents and explain what changed on the page, in one PDF.")
+    ap.add_argument("before", nargs="?", help="PDF, Word, slide, or PostScript file; also REV:PATH at a git revision")
     ap.add_argument("after", nargs="?")
     ap.add_argument("-o", "--out", type=Path,
                     help="the PDF to write; a path that does not end in .pdf is a folder, and the file in it is "
@@ -2243,6 +2500,16 @@ def main(argv: list | None = None) -> int:
             return 0
         if not args.after:
             ap.error("BEFORE and AFTER are required")
+        if args.out:
+            report_path = args.out if args.out.suffix.lower() == ".pdf" else args.out / "visdiff.pdf"
+            for source in [Path(args.before), Path(args.after), args.explain]:
+                if source is None or not source.exists():
+                    continue
+                same = report_path.resolve() == source.resolve()
+                if report_path.exists():
+                    same = same or report_path.samefile(source)
+                if same:
+                    raise Fail(f"the report would overwrite {source}. Choose a different output path.")
         whys = read_explanations(args.explain) if args.explain else {}
         for n, s in args.note:
             if not n.isdigit():
@@ -2253,16 +2520,17 @@ def main(argv: list | None = None) -> int:
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             res = compare(args.before, args.after, tmp, args.box)
-            out = args.out or Path(tempfile.gettempdir()) / "visdiff" / (
-                time.strftime("%Y%m%d-%H%M%S") + f"-{Path(args.before).stem[:30]}-vs-{Path(args.after).stem[:30]}.pdf".replace(":", "_"))
+            out = args.out or Path(tempfile.gettempdir()) / "visdiff" / ((
+                time.strftime("%Y%m%d-%H%M%S") + f"-{Path(args.before).stem[:30]}-vs-{Path(args.after).stem[:30]}-"
+                f"{uuid.uuid4().hex[:12]}.pdf").replace(":", "_"))
             moved = moved_parts(res) if res.places else {}
             exps = explain(res, whys, moved)
             sys.stdout.write(report(res, exps))    # first, so that the agent has the places before the report is made
             sys.stdout.flush()
             unknown = sorted(set(whys) - {pl.number for pl in res.places})
             if unknown:
-                print(f"visdiff: warning: no place {', '.join(map(str, unknown))}; the line is not used",
-                      file=sys.stderr)
+                raise Fail(f"no report written: no place {', '.join(map(str, unknown))}. "
+                           "Check the explanation file against these inputs.")
             # Every place needs a line: a reason, or "unknown" when the agent that runs the tool does not
             # know why the change was made. So no place can go into the report without notice.
             gaps = [pl.number for pl in res.places if not exps[pl.number].why]
@@ -2293,7 +2561,7 @@ def main(argv: list | None = None) -> int:
             else:
                 print("visdiff: warning: no program to open the PDF (open or xdg-open); nothing opened", file=sys.stderr)
         return 1 if res.changes else 0
-    except Fail as e:
+    except (Fail, OSError, UnicodeError) as e:
         print(f"visdiff: {e}", file=sys.stderr)
         return 2
 
